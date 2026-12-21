@@ -20,6 +20,7 @@ export const SERVE_BRIDGE_SERVER_NAME = 'openbridge';
 export const SERVE_BRIDGE_AGENT = 'openbridge';
 export const DEFAULT_PENDING_TIMEOUT_MS = 120000;
 export const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024;
+export const MAX_PENDING_CALLS = 64;
 
 /** Convert Anthropic client tools into MCP tool definitions. */
 export function serveBridgeTools(tools) {
@@ -123,7 +124,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
   let server = null;
   let starting = null;
   let url = '';
-  /** sessionId -> { tools: Map<name, mcpTool>, onToolCall, pending: Map<requestId, { res, timer }> } */
+  /** sessionId -> { tools: Map<name, mcpTool>, onToolCall, pending: Map<response, { res, requestId, timer }> } */
   const sessions = new Map();
 
   const writeJson = (res, status, payload) => {
@@ -198,12 +199,21 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
       });
       return;
     }
+    if (session.pending.size >= MAX_PENDING_CALLS) {
+      respondResult(res, id, {
+        content: [{ type: 'text', text: `OpenBridge: too many pending tool calls for session (limit ${MAX_PENDING_CALLS}).` }],
+        isError: true,
+      });
+      return;
+    }
     const input = isPlainObject(params.arguments) ? params.arguments : {};
     const call = { id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name: tool.name, input };
+    // A client can reuse a JSON-RPC id across simultaneous HTTP requests.
+    const pendingKey = res;
     // Hold the MCP response until the OpenCode run is stopped for this turn:
     // Claude Code owns execution, so there is no real result to return here.
     const timer = setTimeout(() => {
-      session.pending.delete(id);
+      session.pending.delete(pendingKey);
       if (!res.writableEnded && !res.destroyed) {
         respondResult(res, id, {
           content: [{ type: 'text', text: 'OpenBridge: the Claude Code turn did not collect this tool call.' }],
@@ -212,12 +222,15 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
       }
     }, pendingTimeoutMs);
     if (typeof timer.unref === 'function') timer.unref();
-    session.pending.set(id, { res, requestId: id, timer });
+    session.pending.set(pendingKey, { res, requestId: id, timer });
+    res.once('close', () => {
+      if (session.pending.delete(pendingKey)) clearTimeout(timer);
+    });
     try {
       session.onToolCall(call);
     } catch (err) {
       log(`[openbridge] serve tool bridge callback failed: ${err?.message || err}`);
-      session.pending.delete(id);
+      session.pending.delete(pendingKey);
       clearTimeout(timer);
       respondResult(res, id, {
         content: [{ type: 'text', text: 'OpenBridge: the tool bridge callback failed.' }],
@@ -331,7 +344,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
             let lastId = null;
             for (const item of parsed) lastId = isPlainObject(item) && 'id' in item ? item.id : lastId;
             const target = parsed.at(-1);
-            if (isPlainObject(target)) handleRpc(target, { ...res, writeHead: res.writeHead.bind(res), end: res.end.bind(res) });
+            if (isPlainObject(target)) handleRpc(target, res);
             else respondError(res, lastId, -32600, 'Invalid Request');
             return;
           }

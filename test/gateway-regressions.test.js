@@ -28,6 +28,7 @@ import {
 import { missingContextWindowNote } from '../src/runner.js';
 import {
   createServeToolBridge,
+  MAX_PENDING_CALLS,
   mergeServeBridgeConfigContent,
   serveBridgeOpencodeConfig,
   serveBridgeTools,
@@ -1032,6 +1033,41 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
   detachB();
 });
 
+test('serve tool bridge passes the real response to a batch tools/call', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  const detach = bridge.registerSession('ses_batch', {
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    onToolCall: (call) => calls.push(call),
+  });
+
+  let settled = false;
+  const response = mcpPost(url, [
+    { jsonrpc: '2.0', id: 1, method: 'ping' },
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'Bash', arguments: { command: 'batch' }, _meta: { 'ai.opencode/sessionID': 'ses_batch' } },
+    },
+  ]).then((result) => {
+    settled = true;
+    return result;
+  });
+  for (let i = 0; i < 50 && !calls.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].name, 'Bash');
+  assert.deepEqual(calls[0].input, { command: 'batch' });
+  assert.equal(settled, false, 'the batch tool call remains held while Claude Code owns execution');
+
+  detach();
+  const json = await (await response).json();
+  assert.equal(json.id, 2);
+  assert.equal(json.result.isError, true);
+});
+
 test('serve tool bridge scopes tools/list to the requesting session', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
   const url = await bridge.ensureStarted();
@@ -1092,6 +1128,138 @@ test('serve tool bridge ignores a stale detach after a session id is replaced', 
   assert.equal(calls[0].name, 'New');
   newDetach();
   assert.equal((await (await pending).json()).result.isError, true);
+});
+
+test('serve tool bridge settles duplicate JSON-RPC ids independently on detach', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  const detach = bridge.registerSession('ses_duplicate', {
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    onToolCall: (call) => calls.push(call),
+  });
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const first = mcpPost(
+    url,
+    {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'Bash', arguments: { command: 'first' }, _meta: { 'ai.opencode/sessionID': 'ses_duplicate' } },
+    },
+    { signal: firstController.signal },
+  );
+  const second = mcpPost(
+    url,
+    {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'Bash', arguments: { command: 'second' }, _meta: { 'ai.opencode/sessionID': 'ses_duplicate' } },
+    },
+    { signal: secondController.signal },
+  );
+  const settled = Promise.all([first.then((response) => response.json()), second.then((response) => response.json())]);
+  try {
+    for (let i = 0; i < 50 && calls.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(calls.length, 2, 'both duplicate calls reached the active session');
+    detach();
+    const [firstJson, secondJson] = await settled;
+    assert.match(firstJson.result.content[0].text, /handed to the Claude Code client/);
+    assert.match(secondJson.result.content[0].text, /handed to the Claude Code client/);
+    assert.equal(firstJson.id, 9);
+    assert.equal(secondJson.id, 9);
+    assert.equal(firstJson.result.isError, true);
+    assert.equal(secondJson.result.isError, true);
+  } finally {
+    firstController.abort();
+    secondController.abort();
+    await settled.catch(() => {});
+  }
+});
+
+test('serve tool bridge bounds pending calls per session', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  const detach = bridge.registerSession('ses_limit', {
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    onToolCall: (call) => calls.push(call),
+  });
+  const pending = [];
+  for (let id = 0; id < MAX_PENDING_CALLS; id += 1) {
+    pending.push(
+      mcpPost(url, {
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_limit' } },
+      }),
+    );
+  }
+  for (let i = 0; i < 400 && calls.length < MAX_PENDING_CALLS; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(calls.length, MAX_PENDING_CALLS);
+  const overflow = await mcpPost(url, {
+    jsonrpc: '2.0',
+    id: MAX_PENDING_CALLS,
+    method: 'tools/call',
+    params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_limit' } },
+  });
+  const overflowJson = await overflow.json();
+  assert.equal(overflowJson.result.isError, true);
+  assert.match(overflowJson.result.content[0].text, /too many pending/);
+  detach();
+  const settled = await Promise.all(pending.map((request) => request.then((response) => response.json())));
+  assert.equal(settled.length, MAX_PENDING_CALLS);
+  assert.ok(settled.every((response) => response.result.isError));
+});
+
+test('serve tool bridge frees a pending slot when the MCP client disconnects', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  const detach = bridge.registerSession('ses_disconnect', {
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+    onToolCall: (call) => calls.push(call),
+  });
+  const controllers = [];
+  const pending = [];
+  for (let id = 0; id < MAX_PENDING_CALLS; id += 1) {
+    const controller = new AbortController();
+    controllers.push(controller);
+    pending.push(mcpPost(url, {
+      jsonrpc: '2.0', id, method: 'tools/call',
+      params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_disconnect' } },
+    }, { signal: controller.signal }).catch((err) => err));
+  }
+  try {
+    for (let i = 0; i < 400 && calls.length < MAX_PENDING_CALLS; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(calls.length, MAX_PENDING_CALLS);
+    controllers[0].abort();
+    await pending[0];
+    for (let i = 0; i < 50; i += 1) {
+      const next = mcpPost(url, {
+        jsonrpc: '2.0', id: 'new', method: 'tools/call',
+        params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_disconnect' } },
+      });
+      const outcome = await Promise.race([next.then((response) => response.json()), new Promise((resolve) => setTimeout(() => resolve(null), 20))]);
+      if (outcome === null) {
+        pending.push(next);
+        break;
+      }
+      assert.match(outcome.result.content[0].text, /too many pending/);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(calls.length, MAX_PENDING_CALLS + 1, 'the disconnected call releases capacity');
+  } finally {
+    detach();
+    for (const controller of controllers) controller.abort();
+    await Promise.allSettled(pending);
+  }
 });
 
 test('serveChat ends the run on a bridge tool call, returns tool_use, and cleans up the session', async (t) => {
