@@ -1032,6 +1032,68 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
   detachB();
 });
 
+test('serve tool bridge scopes tools/list to the requesting session', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const detachA = bridge.registerSession('ses_a', {
+    tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+  });
+  const detachB = bridge.registerSession('ses_b', {
+    tools: [{ name: 'Read', input_schema: { type: 'object' } }],
+  });
+
+  const listA = await mcpPost(url, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/list',
+    params: { _meta: { 'ai.opencode/sessionID': 'ses_a' } },
+  });
+  const listB = await mcpPost(url, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/list',
+    params: { _meta: { 'ai.opencode/sessionID': 'ses_b' } },
+  });
+  assert.deepEqual((await listA.json()).result.tools.map((tool) => tool.name), ['Bash']);
+  assert.deepEqual((await listB.json()).result.tools.map((tool) => tool.name), ['Read']);
+  const ambiguous = await mcpPost(url, { jsonrpc: '2.0', id: 3, method: 'tools/list' });
+  assert.deepEqual((await ambiguous.json()).result.tools, [], 'unscoped listing cannot expose multiple sessions');
+  const unknown = await mcpPost(url, {
+    jsonrpc: '2.0', id: 4, method: 'tools/list', params: { _meta: { 'ai.opencode/sessionID': 'unknown' } },
+  });
+  assert.deepEqual((await unknown.json()).result.tools, []);
+  detachA();
+  detachB();
+});
+
+test('serve tool bridge ignores a stale detach after a session id is replaced', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const oldDetach = bridge.registerSession('ses_reused', {
+    tools: [{ name: 'Old', input_schema: { type: 'object' } }],
+  });
+  const calls = [];
+  const newDetach = bridge.registerSession('ses_reused', {
+    tools: [{ name: 'New', input_schema: { type: 'object' } }],
+    onToolCall: (call) => calls.push(call),
+  });
+  oldDetach();
+
+  const pending = mcpPost(url, {
+    jsonrpc: '2.0',
+    id: 7,
+    method: 'tools/call',
+    params: { name: 'New', arguments: {}, _meta: { 'ai.opencode/sessionID': 'ses_reused' } },
+  });
+  for (let i = 0; i < 50 && !calls.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(calls.length, 1, 'the replacement session remains attached');
+  assert.equal(calls[0].name, 'New');
+  newDetach();
+  assert.equal((await (await pending).json()).result.isError, true);
+});
+
 test('serveChat ends the run on a bridge tool call, returns tool_use, and cleans up the session', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
   t.after(() => bridge.close());

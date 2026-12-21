@@ -159,6 +159,11 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     return [...byName.values()];
   };
 
+  const sessionIdFromMessage = (msg) => {
+    const params = isPlainObject(msg?.params) ? msg.params : {};
+    return typeof params._meta?.['ai.opencode/sessionID'] === 'string' ? params._meta['ai.opencode/sessionID'] : '';
+  };
+
   /** Returns the tool definition if this session may call `name`. */
   const resolveTool = (session, name) => {
     if (!session || typeof name !== 'string' || !name) return null;
@@ -175,7 +180,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
   const handleToolCall = (msg, res) => {
     const id = msg.id;
     const params = isPlainObject(msg.params) ? msg.params : {};
-    const sessionId = typeof params._meta?.['ai.opencode/sessionID'] === 'string' ? params._meta['ai.opencode/sessionID'] : '';
+    const sessionId = sessionIdFromMessage(msg);
     const session = sessionId ? sessions.get(sessionId) : null;
     if (!session) {
       respondResult(res, id, {
@@ -247,7 +252,13 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
       return;
     }
     if (method === 'tools/list') {
-      respondResult(res, msg.id, { tools: allTools() });
+      const sessionId = sessionIdFromMessage(msg);
+      const session = sessionId ? sessions.get(sessionId) : null;
+      const hasSessionMetadata = isPlainObject(msg.params?._meta) && Object.hasOwn(msg.params._meta, 'ai.opencode/sessionID');
+      const tools = hasSessionMetadata
+        ? (session ? [...session.tools.values()] : [])
+        : (sessions.size === 1 ? allTools() : []);
+      respondResult(res, msg.id, { tools });
       return;
     }
     if (method === 'tools/call') {
@@ -359,10 +370,10 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     if (sessions.has(sessionId)) settlePending(sessionId, 'OpenBridge: the session was restarted.', true);
     const map = new Map();
     for (const tool of serveBridgeTools(tools)) map.set(tool.name, tool);
-    sessions.set(sessionId, { tools: map, onToolCall, pending: new Map() });
+    const registration = { tools: map, onToolCall, pending: new Map() };
+    sessions.set(sessionId, registration);
     return () => {
-      const current = sessions.get(sessionId);
-      if (!current) return;
+      if (sessions.get(sessionId) !== registration) return;
       settlePending(sessionId, 'Tool call handed to the Claude Code client.', true);
       sessions.delete(sessionId);
     };
