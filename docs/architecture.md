@@ -319,8 +319,12 @@ cmd.exe /d /s /c "<quoted command>"
 ```
 
 with `shell: false`, `windowsVerbatimArguments: true`, and MSVCRT-style argument
-quoting. This removes the DEP0190 warning, avoids command injection through
-model names or user paths, and keeps behavior identical on macOS and Linux.
+quoting. Every `cmd.exe` metacharacter in a quoted argument (`% ! ^ " & | < > ( )`)
+is caret-escaped twice: once for the outer `cmd.exe` pass and once for the shim
+line that forwards `%*`, so `%VAR%` and `!VAR!` patterns arrive literally. This
+removes the DEP0190 warning, avoids command injection and variable expansion
+through prompts, model names, or user paths, and keeps behavior identical on
+macOS and Linux.
 
 Temporary Claude `--settings` files are created in a dedicated per-launch
 directory (`<cache>/openbridge/launch-settings-<pid>-<timestamp>/settings.json`)
