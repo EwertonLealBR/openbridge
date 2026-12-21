@@ -342,6 +342,12 @@ Two failure modes are handled explicitly:
   tools, emits the buffered text and retries through `serveChat` at the next
   consecutive index. It surfaces an error if that recovery also fails.
 
+The MCP bridge scopes `tools/list` to `ai.opencode/sessionID` in request
+metadata. Clients omitting that key see tools only when one turn is attached.
+Reusing a session ID retires the old registration; its detach callback cannot
+affect the new turn. Each turn holds at most 64 pending HTTP responses, even
+when JSON-RPC IDs repeat. Disconnecting releases a slot without ending the turn.
+
 When the MCP bridge receives a tool call, `serveChat` waits for 120 ms of quiet
 after the most recent call, even if a normal message poll wakes up sooner.
 Calls received during the final narration read join the same batch. This is
