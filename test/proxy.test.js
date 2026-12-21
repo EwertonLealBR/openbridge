@@ -6902,64 +6902,28 @@ test('serve lane streaming: emits keepalive comments while waiting and completes
   assert.equal(events.at(-1).event, 'message_stop');
 });
 
-test('serve lane streaming: timeout after keepalive headers emits an SSE error cleanly', async (t) => {
-  const proxy = await startProxy({
-    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
-    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
-    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
-    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
-    chatImpl: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 80));
-      throw new OpenBridgeError('opencode serve did not answer before the timeout', {
-        code: 'SERVE_TIMEOUT',
-        timeoutMs: 500,
-        elapsedMs: 500,
-      });
-    },
-    serveKeepaliveGraceMs: 5,
-    serveKeepaliveMs: 10,
-  });
-  t.after(() => proxy.close());
-  const res = await request(proxy.port, {
-    body: {
-      model: 'claude-code/opencode/iceman-free',
-      stream: true,
-      max_tokens: 16,
-      messages: [{ role: 'user', content: 'hi' }],
-    },
-  });
-  assert.equal(res.status, 200, res.raw);
-  assert.match(res.raw, /: keepalive\n\n/);
-  const events = parseSseEvents(res.raw);
-  const errorEvent = events.find((e) => e.event === 'error');
-  assert.ok(errorEvent, 'committed streaming error becomes an SSE error event');
-  assert.match(errorEvent.data.error.message, /OpenCode model run timed out after 0\.5s/);
-  assert.doesNotMatch(errorEvent.data.error.message, /local opencode serve failed/);
-  assert.equal(events.at(-1).event, 'message_stop');
-});
-
-async function committedStall(t, progress) {
+async function streamDeadline(t, code, stage) {
+  let attempts = 0;
   const proxy = await startProxy({
     providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
     defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
     models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
     chatImpl: async ({ onProgress }) => {
-      if (progress) onProgress(progress);
-      else await new Promise((resolve) => setTimeout(resolve, 40));
-      throw new OpenBridgeError('opencode serve stopped progressing after 3000ms', {
-        code: 'SERVE_STALLED',
-        phase: 'mid_stream',
-        timeoutMs: 3000,
+      attempts += 1;
+      if (stage === 'keepalive' || stage === 'silent') await new Promise((resolve) => setTimeout(resolve, 40));
+      if (stage === 'text' || stage === 'thinking') onProgress({ type: stage, delta: 'Partial output.' });
+      throw new OpenBridgeError('model deadline reached', {
+        code,
+        phase: stage === 'early' ? 'first_progress' : 'mid_stream',
+        timeoutMs: code === 'SERVE_TIMEOUT' ? 500 : 3000,
         elapsedMs: 5000,
-        idleMs: 4000,
-        lastMessageId: 'msg_1',
-        partialChars: 42,
       });
     },
     serveKeepaliveGraceMs: 5,
     serveKeepaliveMs: 10,
-    serveProgressGraceMs: 5,
+    // Exercise the keepalive-only path separately from the silent message_start.
+    serveProgressGraceMs: stage === 'silent' ? 5 : 0,
     serveProgressUsageMs: 20,
   });
   t.after(() => proxy.close());
@@ -6971,30 +6935,49 @@ async function committedStall(t, progress) {
       messages: [{ role: 'user', content: 'hi' }],
     },
   });
-  assert.equal(res.status, 200, res.raw);
-  const events = parseSseEvents(res.raw);
-  const errorEvent = events.find((e) => e.event === 'error');
-  assert.ok(errorEvent, 'committed stall becomes an SSE error event');
-  assert.equal(errorEvent.data.error.type, 'invalid_request_error');
-  assert.match(errorEvent.data.error.message, /OpenCode model run stopped progressing after 3s/);
-  assert.doesNotMatch(errorEvent.data.error.message, /local opencode serve failed/);
-  assert.equal(events.filter((e) => e.event === 'message_start').length, 1);
-  assert.equal(events.at(-1).event, 'message_stop');
-  return events;
+  assert.equal(attempts, 1);
+  return res;
 }
 
-test('serve lane streaming: committed SERVE_STALLED emits non-retryable SSE error and message_stop', async (t) => {
-  const events = await committedStall(t);
-  assert.ok(!events.some((e) => e.event === 'content_block_stop'));
-});
+for (const code of ['SERVE_TIMEOUT', 'SERVE_STALLED']) {
+  test(`serve lane streaming: ${code} before headers keeps its HTTP retry policy`, async (t) => {
+    const res = await streamDeadline(t, code, 'early');
+    assert.equal(res.status, 504, res.raw);
+    assert.equal(res.json().error.type, 'api_error');
+    assert.equal(res.headers['x-should-retry'], code === 'SERVE_TIMEOUT' ? 'true' : 'false');
+    assert.equal(res.headers['retry-after'], undefined);
+  });
 
-test('serve lane streaming: committed SERVE_STALLED closes thinking before the error', async (t) => {
-  const events = await committedStall(t, { type: 'thinking', delta: 'Considering the next step.' });
-  const thinking = events.find((e) => e.event === 'content_block_start');
-  assert.equal(thinking.data.content_block.type, 'thinking');
-  assert.deepEqual(events.slice(-3).map((e) => e.event), ['content_block_stop', 'error', 'message_stop']);
-  assert.equal(events.at(-3).data.index, thinking.data.index);
-});
+  for (const stage of ['keepalive', 'silent', 'thinking', 'text']) {
+    test(`serve lane streaming: committed ${code} after ${stage} ends with one non-retryable error`, async (t) => {
+      const res = await streamDeadline(t, code, stage);
+      assert.equal(res.status, 200, res.raw);
+      assert.equal(res.headers['x-should-retry'], undefined);
+      assert.equal(res.headers['retry-after'], undefined);
+      if (stage === 'keepalive') assert.match(res.raw, /: keepalive\n\n/);
+      const events = parseSseEvents(res.raw);
+      const names = events.map((e) => e.event);
+      for (const name of ['message_start', 'error', 'message_stop']) {
+        assert.equal(names.filter((n) => n === name).length, 1, name);
+      }
+      assert.deepEqual(names.slice(-2), ['error', 'message_stop']);
+      const { error } = events.at(-2).data;
+      assert.equal(error.type, 'invalid_request_error');
+      assert.match(error.message, code === 'SERVE_TIMEOUT'
+        ? /OpenCode model run timed out after 0\.5s/
+        : /OpenCode model run stopped progressing after 3s/);
+      assert.doesNotMatch(error.message, /local opencode serve failed/);
+      if (stage === 'thinking' || stage === 'text') {
+        const start = events.find((e) => e.event === 'content_block_start');
+        assert.equal(start.data.content_block.type, stage);
+        assert.equal(names.at(-3), 'content_block_stop');
+        assert.equal(events.at(-3).data.index, start.data.index);
+      } else {
+        assert.ok(!names.includes('content_block_stop'));
+      }
+    });
+  }
+}
 
 test('serve lane non-stream: pre-header SERVE_STALLED returns 504 non-retryable with clear wording', async (t) => {
   let chatCalls = 0;
