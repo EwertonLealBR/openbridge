@@ -6,7 +6,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import {
   chmod as chmodAsync,
   mkdir as mkdirAsync,
@@ -4666,14 +4666,30 @@ function pidAlive(pid) {
   }
 }
 
-function readLockPid(lockFile) {
+function reclaimStateLockSync(lockFile) {
+  const observed = readFileSync(lockFile, 'utf8');
+  const st = statSync(lockFile);
+  const pid = Number.parseInt(observed.trim().split(/\s+/)[0], 10);
+  const ownerGone = Number.isFinite(pid) && pid > 0 && !pidAlive(pid);
+  if (!ownerGone && Date.now() - st.mtimeMs <= STATE_LOCK_STALE_MS) return false;
+
+  // The owner may have changed during the PID probe. Check both before
+  // moving the file and on the exact file we moved.
+  if (readFileSync(lockFile, 'utf8') !== observed) return false;
+  const tombstone = `${lockFile}.${process.pid}.${randomUUID()}.stale`;
+  renameSync(lockFile, tombstone);
+  let matched = false;
   try {
-    const raw = readFileSync(lockFile, 'utf8').trim();
-    if (!raw) return null;
-    const pid = Number.parseInt(raw.split(/\s+/)[0], 10);
-    return Number.isFinite(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
+    // Empty locks have no token yet. Check file identity as well.
+    const moved = statSync(tombstone);
+    matched = moved.dev === st.dev && moved.ino === st.ino && moved.mtimeMs === st.mtimeMs
+      && readFileSync(tombstone, 'utf8') === observed;
+    return matched;
+  } finally {
+    // link is exclusive: renaming back could overwrite a third owner.
+    // Leave the displaced file intact if it cannot be restored.
+    if (!matched) linkSync(tombstone, lockFile);
+    unlinkSync(tombstone);
   }
 }
 
@@ -4685,13 +4701,14 @@ function withStateLock(file, fn) {
     return false;
   }
   const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
+  const token = `${process.pid} ${randomUUID()}\n`;
   let acquired = false;
   while (Date.now() < deadline) {
     try {
       const fd = openSync(lockFile, 'wx');
       try {
         // Include a unique token so we only release the lock we owned.
-        writeFileSync(fd, `${process.pid} ${randomUUID()}\n`);
+        writeFileSync(fd, token);
       } finally {
         closeSync(fd);
       }
@@ -4700,18 +4717,7 @@ function withStateLock(file, fn) {
     } catch (err) {
       if (err && err.code === 'EEXIST') {
         try {
-          const st = statSync(lockFile);
-          const pid = readLockPid(lockFile);
-          const stale = Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS;
-          const ownerGone = pid !== null && !pidAlive(pid);
-          if (stale || ownerGone) {
-            try {
-              unlinkSync(lockFile);
-            } catch {
-              /* someone else broke it first */
-            }
-            continue;
-          }
+          if (reclaimStateLockSync(lockFile)) continue;
         } catch {
           /* lock released or unreadable; retry */
         }
@@ -4735,7 +4741,7 @@ function withStateLock(file, fn) {
   } finally {
     try {
       const raw = readFileSync(lockFile, 'utf8');
-      if (raw.startsWith(`${process.pid} `)) unlinkSync(lockFile);
+      if (raw === token) unlinkSync(lockFile);
     } catch {
       /* already removed */
     }
