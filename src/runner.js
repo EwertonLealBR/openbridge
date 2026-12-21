@@ -4,11 +4,12 @@
 // tightly scoped environment pointing at the ephemeral local proxy, forwards
 // signals, and guarantees proxy shutdown when claude exits.
 
+import { withFileLockSync } from './file-lock.js';
 import { spawnSafe, spawnSyncSafe } from './spawn.js';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, join } from 'node:path';
 
 /** Locate the claude executable. Returns null when not installed. */
 export function findClaudeExecutable({ env = process.env, platform = process.platform } = {}) {
@@ -286,44 +287,7 @@ export function claudeSupportsDefaultModel(version) {
   return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 236)));
 }
 
-const SETTINGS_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
-function sleepSync(ms) {
-  Atomics.wait(SETTINGS_LOCK_SLEEP, 0, 0, ms);
-}
-
-function withSettingsLock(file, fn) {
-  const lockFile = `${file}.openbridge.lock`;
-  let fd = null;
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    try {
-      fd = openSync(lockFile, 'wx');
-      break;
-    } catch (err) {
-      if (err?.code === 'ENOENT') {
-        try { mkdirSync(dirname(file), { recursive: true }); } catch { /* best effort */ }
-        continue;
-      }
-      if (err?.code === 'EEXIST') {
-        try {
-          const st = statSync(lockFile);
-          if (Date.now() - st.mtimeMs > 5000) unlinkSync(lockFile);
-        } catch { /* lock released */ }
-        sleepSync(10);
-        continue;
-      }
-      break; // unreadable/read-only settings dir: proceed best-effort
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* best effort */ }
-      try { unlinkSync(lockFile); } catch { /* best effort */ }
-    }
-  }
-}
+const SETTINGS_LOCK = { timeoutMs: 2000, staleMs: 5000, protectLive: true };
 
 /**
  * Snapshot `~/.claude/settings.json` before launching claude and make sure a
@@ -354,7 +318,7 @@ export function createClaudeSettingsGuard({
   const sanitize = ({ capture = false } = {}) => {
     try {
       if (!existsSync(file)) return;
-      withSettingsLock(file, () => {
+      withFileLockSync(`${file}.openbridge.lock`, SETTINGS_LOCK, (owns) => {
         if (!existsSync(file)) return;
         const raw = readFileSync(file, 'utf8');
         const current = safeParseObject(raw);
@@ -362,6 +326,8 @@ export function createClaudeSettingsGuard({
         if (capture && typeof onSelectedGatewayModel === 'function') {
           try { onSelectedGatewayModel(current.model); } catch { /* best effort */ }
         }
+        // Capturing the selection can block while another writer takes over.
+        if (!owns()) return;
         if (originalModel) current.model = originalModel;
         else delete current.model;
         const keys = Object.keys(current);

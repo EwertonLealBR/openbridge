@@ -5,12 +5,12 @@
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
+import { withFileLockAsync, withFileLockSync } from './file-lock.js';
 import { createRequire } from 'node:module';
-import { chmodSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import {
   chmod as chmodAsync,
   mkdir as mkdirAsync,
-  open as openAsync,
   readFile as readFileAsync,
   rename as renameAsync,
   stat as statAsync,
@@ -4652,102 +4652,16 @@ export function readOpenbridgeState({ homedir, env = process.env, platform = pro
   return data;
 }
 
-const STATE_LOCK_TIMEOUT_MS = 15000;
-// A live holder must outlive the acquisition timeout before age alone can
-// reclaim it. Dead owners are still reclaimed immediately.
-const STATE_LOCK_STALE_MS = 60000;
-
-function pidAlive(pid) {
-  if (!pid || !Number.isFinite(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return !!(err && err.code === 'EPERM');
-  }
-}
-
-function reclaimStateLockSync(lockFile) {
-  const observed = readFileSync(lockFile, 'utf8');
-  const st = statSync(lockFile);
-  const pid = Number.parseInt(observed.trim().split(/\s+/)[0], 10);
-  const ownerGone = Number.isFinite(pid) && pid > 0 && !pidAlive(pid);
-  if (!ownerGone && Date.now() - st.mtimeMs <= STATE_LOCK_STALE_MS) return false;
-
-  // The owner may have changed during the PID probe. Check both before
-  // moving the file and on the exact file we moved.
-  if (readFileSync(lockFile, 'utf8') !== observed) return false;
-  const tombstone = `${lockFile}.${process.pid}.${randomUUID()}.stale`;
-  renameSync(lockFile, tombstone);
-  let matched = false;
-  try {
-    // Empty locks have no token yet. Check file identity as well.
-    const moved = statSync(tombstone);
-    matched = moved.dev === st.dev && moved.ino === st.ino && moved.mtimeMs === st.mtimeMs
-      && readFileSync(tombstone, 'utf8') === observed;
-    return matched;
-  } finally {
-    // link is exclusive: renaming back could overwrite a third owner.
-    // Leave the displaced file intact if it cannot be restored.
-    if (!matched) linkSync(tombstone, lockFile);
-    unlinkSync(tombstone);
-  }
-}
+const STATE_LOCK = { timeoutMs: 15000, staleMs: 60000 };
 
 function withStateLock(file, fn) {
-  const lockFile = `${file}.lock`;
-  try {
-    ensureStateDirSync(dirname(file));
-  } catch {
-    return false;
-  }
-  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
-  const token = `${process.pid} ${randomUUID()}\n`;
-  let acquired = false;
-  while (Date.now() < deadline) {
-    try {
-      const fd = openSync(lockFile, 'wx');
-      try {
-        // Include a unique token so we only release the lock we owned.
-        writeFileSync(fd, token);
-      } finally {
-        closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if (err && err.code === 'EEXIST') {
-        try {
-          if (reclaimStateLockSync(lockFile)) continue;
-        } catch {
-          /* lock released or unreadable; retry */
-        }
-        sleepSync(10);
-        continue;
-      }
-      if (err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY')) {
-        // Windows can surface a transient access/sharing error while another
-        // writer is releasing the lock; retry until the acquisition deadline.
-        sleepSync(10);
-        continue;
-      }
-      if (err && err.code === 'EROFS') return false;
-      break;
-    }
-  }
-  if (!acquired) return false;
-  let result;
-  try {
-    result = fn();
-  } finally {
-    try {
-      const raw = readFileSync(lockFile, 'utf8');
-      if (raw === token) unlinkSync(lockFile);
-    } catch {
-      /* already removed */
-    }
-  }
-  return result;
+  try { ensureStateDirSync(dirname(file)); } catch { return false; }
+  return withFileLockSync(`${file}.lock`, STATE_LOCK, fn);
+}
+
+async function withStateLockAsync(file, fn) {
+  try { await ensureStateDirAsync(dirname(file)); } catch { return false; }
+  return withFileLockAsync(`${file}.lock`, STATE_LOCK, fn);
 }
 
 function delay(ms) {
@@ -4767,12 +4681,13 @@ async function readOpenbridgeStateForWrite(file) {
   return null;
 }
 
-async function writeOpenbridgeStateForWrite(state, file) {
+async function writeOpenbridgeStateForWrite(state, file, owns) {
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
     await writeFileAsync(tmp, JSON.stringify(state, null, 2) + String.fromCharCode(10), { mode: 0o600 });
     for (let attempt = 0; attempt < 25; attempt += 1) {
       try {
+        if (!await owns()) return false;
         await renameAsync(tmp, file);
         try { cacheSet(file, await statAsync(file), state); } catch { stateCache.delete(file); }
         return true;
@@ -4787,61 +4702,6 @@ async function writeOpenbridgeStateForWrite(state, file) {
     return false;
   } finally {
     try { await unlinkAsync(tmp); } catch { /* best effort */ }
-  }
-}
-
-async function withStateLockAsync(file, fn) {
-  const lockFile = `${file}.lock`;
-  try { await ensureStateDirAsync(dirname(file)); } catch { return false; }
-  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS;
-  let token = null;
-  while (Date.now() < deadline) {
-    try {
-      const fd = await openAsync(lockFile, 'wx');
-      token = `${process.pid} ${randomUUID()}`;
-      try { await fd.writeFile(`${token}\n`); } finally { await fd.close(); }
-      break;
-    } catch (err) {
-      if (err && (err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EBUSY')) {
-        await delay(10);
-        continue;
-      }
-      if (err?.code !== 'EEXIST') return false;
-      try {
-        const st = await statAsync(lockFile);
-        const raw = (await readFileAsync(lockFile, 'utf8')).trim();
-        const pid = Number.parseInt(raw.split(/\s+/)[0], 10);
-        const ownerGone = Number.isFinite(pid) && pid > 0 && !pidAlive(pid);
-        if (ownerGone || Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
-          const observed = raw;
-          const tombstone = `${lockFile}.${process.pid}.${randomUUID()}.stale`;
-          try {
-            await renameAsync(lockFile, tombstone);
-            const moved = (await readFileAsync(tombstone, 'utf8')).trim();
-            if (moved !== observed) {
-              // A replacement owner acquired the lock between our read and
-              // rename. Put its lock back when the path is still free; never
-              // delete a lock that we did not observe.
-              try { await renameAsync(tombstone, lockFile); } catch { /* path already reacquired */ }
-              await delay(10);
-              continue;
-            }
-            await unlinkAsync(tombstone);
-          } catch { /* another contender won the race */ }
-          continue;
-        }
-      } catch { /* released or unreadable; retry */ }
-      await delay(10);
-    }
-  }
-  if (!token) return false;
-  try {
-    return await fn();
-  } finally {
-    try {
-      const raw = (await readFileAsync(lockFile, 'utf8')).trim();
-      if (raw === token) await unlinkAsync(lockFile);
-    } catch { /* already removed */ }
   }
 }
 
@@ -4890,12 +4750,13 @@ export function updateOpenbridgeState(mutator, { homedir, env = process.env, pla
   if (typeof mutator !== 'function') return false;
   const file = openbridgeStatePath({ homedir, env, platform });
   const opts = { homedir, env, platform };
-  return withStateLock(file, () => {
+  return withStateLock(file, (owns) => {
     const raw = readJsonFile(file);
     const state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     const patch = mutator(state);
     if (patch === false || patch === null) return false;
     if (patch !== undefined && (typeof patch !== 'object' || Array.isArray(patch))) return false;
+    if (!owns()) return false;
     return writeOpenbridgeState(patch ? { ...state, ...patch } : state, opts);
   });
 }
@@ -4904,12 +4765,12 @@ export function updateOpenbridgeState(mutator, { homedir, env = process.env, pla
 export async function updateOpenbridgeStateAsync(mutator, { homedir, env = process.env, platform = process.platform } = {}) {
   if (typeof mutator !== 'function') return false;
   const file = openbridgeStatePath({ homedir, env, platform });
-  return withStateLockAsync(file, async () => {
+  return withStateLockAsync(file, async (owns) => {
     const state = (await readOpenbridgeStateForWrite(file)) || {};
     const patch = await mutator(state);
     if (patch === false || patch === null) return false;
     if (patch !== undefined && (typeof patch !== 'object' || Array.isArray(patch))) return false;
-    return writeOpenbridgeStateForWrite(patch ? { ...state, ...patch } : state, file);
+    return writeOpenbridgeStateForWrite(patch ? { ...state, ...patch } : state, file, owns);
   });
 }
 
