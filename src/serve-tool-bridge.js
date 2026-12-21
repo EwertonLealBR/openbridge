@@ -14,9 +14,12 @@
 
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { VERSION } from './version.js';
 
 export const SERVE_BRIDGE_SERVER_NAME = 'openbridge';
 export const SERVE_BRIDGE_AGENT = 'openbridge';
+export const DEFAULT_PENDING_TIMEOUT_MS = 120000;
+export const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024;
 
 /** Convert Anthropic client tools into MCP tool definitions. */
 export function serveBridgeTools(tools) {
@@ -116,7 +119,7 @@ export function mergeServeBridgeConfigContent(existing, bridgeUrl, extraConfig =
  * Start the in-process MCP server for the serve tool bridge.
  * `ensureStarted()` is idempotent and resolves to the MCP URL.
  */
-export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pendingTimeoutMs = 120000 } = {}) {
+export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pendingTimeoutMs = DEFAULT_PENDING_TIMEOUT_MS } = {}) {
   let server = null;
   let starting = null;
   let url = '';
@@ -229,7 +232,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
       respondResult(res, msg.id, {
         protocolVersion: requested || '2025-11-25',
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'openbridge', version: '1.0.0' },
+        serverInfo: { name: SERVE_BRIDGE_SERVER_NAME, version: VERSION },
       });
       return;
     }
@@ -296,7 +299,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
         let size = 0;
         req.on('data', (chunk) => {
           size += chunk.length;
-          if (size > 8 * 1024 * 1024) {
+          if (size > MAX_RPC_BODY_BYTES) {
             if (!res.writableEnded) {
               res.writeHead(413, { 'content-type': 'application/json' });
               res.end(JSON.stringify({ error: 'payload too large' }));
@@ -396,6 +399,5 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     registerSession,
     hasTools,
     close,
-    _sessions: sessions,
   };
 }
