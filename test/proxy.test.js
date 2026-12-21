@@ -971,7 +971,7 @@ test('SSE usage merges early cache counts and later totals in live and buffered 
   assert.deepEqual(live[0].message.usage, { input_tokens: 48, cache_read_input_tokens: 32, output_tokens: 2 });
   const usage = { input_tokens: 40, cache_read_input_tokens: 32, cache_creation_input_tokens: 8, output_tokens: 9 };
   assert.deepEqual(live.at(-2).usage, usage);
-  assert.deepEqual(buffered[0].message.usage, usage);
+  assert.deepEqual(buffered[0].message.usage, { ...usage, output_tokens: 0 });
   assert.deepEqual(buffered.at(-2).usage, usage);
 });
 
@@ -1001,7 +1001,7 @@ test('SSE usage on truncation counts visible text and excludes unfinished tool c
   assert.equal(events.at(-1).type, 'content_block_stop');
 });
 
-test('SSE usage from a JSON completion is preserved at both ends of the message', () => {
+test('SSE from a JSON completion reports output tokens only in the final delta', () => {
   const requestBody = fullAnthropicBody({ stream: true });
   const choices = [{ message: { content: 'hello world' } }];
   for (const [usage, expected] of [
@@ -1010,9 +1010,14 @@ test('SSE usage from a JSON completion is preserved at both ends of the message'
     [undefined, { input_tokens: estimateTokens(requestBody), output_tokens: 3 }],
   ]) {
     const events = [];
-    bridgeNonStreamIntoSse({ choices, usage }, 'm', (_, data) => events.push(data), requestBody);
-    assert.deepEqual(events[0].message.usage, expected);
+    const meta = bridgeNonStreamIntoSse({ choices, usage }, 'm', (_, data) => events.push(data), requestBody);
+    assert.deepEqual(events[0].message.usage, { ...expected, output_tokens: 0 });
+    assert.deepEqual(events.map((e) => e.type), [
+      'message_start', 'ping', 'content_block_start', 'content_block_delta',
+      'content_block_stop', 'message_delta', 'message_stop',
+    ]);
     assert.deepEqual(events.at(-2).usage, expected);
+    assert.deepEqual(meta.usage, expected);
   }
 });
 
@@ -1198,7 +1203,28 @@ test('integration: upstream error object mid-stream becomes an Anthropic error e
   const errEvent = events.find((e) => e.event === 'error');
   assert.ok(errEvent, 'expected an SSE error event');
   assert.match(errEvent.data.error.message, /upstream exploded/);
-  assert.equal(events[events.length - 1].event, 'message_stop');
+  assert.deepEqual(events.slice(-3).map((e) => e.event), ['content_block_stop', 'error', 'message_stop']);
+  assert.equal(events.at(-3).data.index, events.find((e) => e.event === 'content_block_start').data.index);
+  assert.ok(!events.some((e) => e.event === 'message_delta'));
+});
+
+test('SSE error closes text after a live tool exactly once and never repairs a partial tool', async () => {
+  const tool = (index, args) => ({ index, id: 'call_' + index, function: { name: 'lookup', arguments: args } });
+  for (const args of ['{}', '{"key":']) {
+    const raw = sse({ choices: [{ delta: { tool_calls: [tool(0, args)] } }] })
+      + sse({ choices: [{ delta: { content: 'after' } }] })
+      + sse({ error: { message: 'stream failed' } });
+    const events = [];
+    await assert.rejects(bridgeOpenaiStreamToAnthropic(
+      new Response(raw).body, (_, data) => events.push(data), () => {}, { liveTools: true },
+    ), /stream failed/);
+    const blocks = events.filter((e) => e.type.startsWith('content_block_'));
+    assert.deepEqual(blocks.filter((e) => e.type === 'content_block_start').map((e) => e.content_block.type),
+      args === '{}' ? ['tool_use', 'text'] : []);
+    assert.deepEqual(blocks.filter((e) => e.type === 'content_block_stop').map((e) => e.index),
+      args === '{}' ? [0, 1] : []);
+    assert.ok(!events.some((e) => e.type === 'message_delta' || e.type === 'message_stop'));
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -6912,14 +6938,15 @@ test('serve lane streaming: timeout after keepalive headers emits an SSE error c
   assert.equal(events.at(-1).event, 'message_stop');
 });
 
-test('serve lane streaming: committed SERVE_STALLED emits non-retryable SSE error and message_stop', async (t) => {
+async function committedStall(t, progress) {
   const proxy = await startProxy({
     providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'test-token', compat: 'openai', integrationID: 'opencode' }]]),
     defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
     models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
-    chatImpl: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 40));
+    chatImpl: async ({ onProgress }) => {
+      if (progress) onProgress(progress);
+      else await new Promise((resolve) => setTimeout(resolve, 40));
       throw new OpenBridgeError('opencode serve stopped progressing after 3000ms', {
         code: 'SERVE_STALLED',
         phase: 'mid_stream',
@@ -6953,6 +6980,20 @@ test('serve lane streaming: committed SERVE_STALLED emits non-retryable SSE erro
   assert.doesNotMatch(errorEvent.data.error.message, /local opencode serve failed/);
   assert.equal(events.filter((e) => e.event === 'message_start').length, 1);
   assert.equal(events.at(-1).event, 'message_stop');
+  return events;
+}
+
+test('serve lane streaming: committed SERVE_STALLED emits non-retryable SSE error and message_stop', async (t) => {
+  const events = await committedStall(t);
+  assert.ok(!events.some((e) => e.event === 'content_block_stop'));
+});
+
+test('serve lane streaming: committed SERVE_STALLED closes thinking before the error', async (t) => {
+  const events = await committedStall(t, { type: 'thinking', delta: 'Considering the next step.' });
+  const thinking = events.find((e) => e.event === 'content_block_start');
+  assert.equal(thinking.data.content_block.type, 'thinking');
+  assert.deepEqual(events.slice(-3).map((e) => e.event), ['content_block_stop', 'error', 'message_stop']);
+  assert.equal(events.at(-3).data.index, thinking.data.index);
 });
 
 test('serve lane non-stream: pre-header SERVE_STALLED returns 504 non-retryable with clear wording', async (t) => {

@@ -695,6 +695,7 @@ test('serve lane emits a completed <openbridge_tool_call> as tool_use immediatel
 test('serve lane emits running output_tokens progress updates on a long turn', async (t) => {
   let polls = 0;
   let sawProgress = false;
+  let received = '';
   let releaseIdle;
   const idleGate = new Promise((resolve) => { releaseIdle = resolve; });
   const fetchImpl = async (url, init = {}) => {
@@ -734,7 +735,9 @@ test('serve lane emits running output_tokens progress updates on a long turn', a
       messages: [{ role: 'user', content: 'hi' }],
     },
     (chunk) => {
-      if (!sawProgress && /"type":"message_delta"/.test(chunk) && /"stop_reason":null/.test(chunk)) {
+      received += chunk;
+      const updates = parseSseEvents(received).filter((e) => e.event === 'message_delta');
+      if (!sawProgress && updates.some((e) => e.data.delta?.stop_reason === null && e.data.usage?.output_tokens > 0)) {
         sawProgress = true;
         releaseIdle();
       }
@@ -743,6 +746,14 @@ test('serve lane emits running output_tokens progress updates on a long turn', a
   assert.equal(res.status, 200, res.raw);
   assert.ok(sawProgress, 'a mid-stream message_delta with running usage arrives before finish');
   const messageDeltas = res.events.filter((e) => e.event === 'message_delta');
+  // A client keeps consuming text until it sees a stop reason, even after a usage update.
+  let text = '';
+  for (const { event, data } of res.events) {
+    if (event === 'message_delta' && data.delta.stop_reason != null) break;
+    if (data.delta?.type === 'text_delta') text += data.delta.text;
+  }
+  assert.equal(text, 'Streaming some answer text. And more of it.');
+  assert.equal(messageDeltas.filter((e) => e.data.delta.stop_reason != null).length, 1);
   const progress = messageDeltas.filter((e) => e.data.delta?.stop_reason === null);
   assert.ok(progress.length >= 1, 'progress message_delta events carry a running token estimate');
   assert.ok(progress.every((e) => e.data.usage.output_tokens > 0), 'running output_tokens is non-zero');
