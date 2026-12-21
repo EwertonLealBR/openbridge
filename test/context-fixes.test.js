@@ -307,28 +307,35 @@ test('context resolver handles cooldown, stale TTL refresh, single-flight abort,
   assert.equal(ra.contextTokens, 100);
   assert.equal(rb.contextTokens, 200);
 
-  // Timeout aborts the refresh signal and arms cooldown.
-  let aborted = false;
-  let hangCalls = 0;
-  const hanging = createModelContextResolver({
-    models: [],
-    timeoutMs: 30,
-    cooldownMs: 5000,
-    refreshFn: ({ signal }) => {
-      hangCalls += 1;
-      return new Promise((resolve, reject) => {
-        signal.addEventListener('abort', () => {
-          aborted = true;
-          reject(new Error('aborted'));
+  // Timeout aborts the refresh signal and arms cooldown. Keep a referenced
+  // handle alive so Node's event loop cannot exit before the resolver's own
+  // unref'd timeout fires in an isolated test process.
+  const keepAlive = setTimeout(() => {}, 500);
+  try {
+    let aborted = false;
+    let hangCalls = 0;
+    const hanging = createModelContextResolver({
+      models: [],
+      timeoutMs: 30,
+      cooldownMs: 5000,
+      refreshFn: ({ signal }) => {
+        hangCalls += 1;
+        return new Promise((resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(new Error('aborted'));
+          });
         });
-      });
-    },
-  });
-  const timedOut = await hanging.resolve({ provider: 'p', modelId: 'slow' });
-  assert.equal(timedOut.contextTokens, null);
-  assert.equal(aborted, true);
-  await hanging.resolve({ provider: 'p', modelId: 'slow' });
-  assert.equal(hangCalls, 1);
+      },
+    });
+    const timedOut = await hanging.resolve({ provider: 'p', modelId: 'slow' });
+    assert.equal(timedOut.contextTokens, null);
+    assert.equal(aborted, true);
+    await hanging.resolve({ provider: 'p', modelId: 'slow' });
+    assert.equal(hangCalls, 1);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test('provider metadata pagination/headers and config override precedence with accurate conflict warning', async () => {
