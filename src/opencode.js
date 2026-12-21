@@ -4095,7 +4095,7 @@ export async function serveChat({
   const clientTools = Array.isArray(body?.tools) ? body.tools : [];
   const useBridge = Boolean(toolBridge && clientTools.length);
   let detachBridge = null;
-  let bridgeCalls = [];
+  const bridgeCalls = [];
   let bridgeSettleResolve = null;
   let bridgeSettleTimer = null;
   const BRIDGE_CALL_SETTLE_MS = 120;
@@ -4373,8 +4373,8 @@ export async function serveChat({
       // A tool call arrived over the MCP bridge: end this OpenCode run now and
       // hand the call(s) to Claude Code for approval and execution.
       if (bridgeCalls.length) {
-        const bridgedCalls = bridgeCalls;
-        bridgeCalls = [];
+        // A regular poll can win the race while the burst is still settling.
+        if (bridgeSettleTimer) continue;
         let narration = lastText;
         try {
           const listedNow = await call(
@@ -4398,8 +4398,9 @@ export async function serveChat({
           if (err && err.code === 'SERVE_CANCELLED') throw err;
         }
         const served = parseServeToolCalls(narration || '', allowedTools);
-        const seenIds = new Set(bridgedCalls.map((c) => c.id));
-        const mergedCalls = [...bridgedCalls, ...served.toolCalls.filter((c) => !seenIds.has(c.id))];
+        // Calls can also arrive while the final narration request is in flight.
+        const seenIds = new Set(bridgeCalls.map((c) => c.id));
+        const mergedCalls = [...bridgeCalls, ...served.toolCalls.filter((c) => !seenIds.has(c.id))];
         return finalAnswer({ text: served.text, modelId, sessionId, toolCalls: mergedCalls });
       }
 
