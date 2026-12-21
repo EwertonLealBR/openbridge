@@ -1159,6 +1159,12 @@ export function stripDsmlTags(text) {
   return stripper.push(text) + stripper.flush();
 }
 
+// Some providers repeat the full field on every argument delta. Others
+// split it across frames. Only suppress an exact repeat of the field so far.
+function appendToolField(current, part) {
+  return !part || part === current ? current : current + part;
+}
+
 export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody, defaultModel = 'unknown', liveTools = false } = {}) {
   // DSML framing tags are stripped from every lane; reasoning wrappers keep
   // their explicit opt-in (sanitizeThink).
@@ -1269,7 +1275,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     writeEvent('content_block_start', {
       type: 'content_block_start',
       index,
-      content_block: { type: 'tool_use', id: tb.id, name: tb.name || 'unknown_tool', input: {} },
+      content_block: { type: 'tool_use', id: tb.id || `toolu_${randomUUID()}`, name: tb.name || 'unknown_tool', input: {} },
     });
     if (tb.rawArgs.length) {
       outputChars += tb.rawArgs.length;
@@ -1280,28 +1286,12 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
       });
     }
     writeEvent('content_block_stop', { type: 'content_block_stop', index });
-  };
-
-  // liveTools: the tool_use block was already started when its id+name were
-  // known; close it now with the repaired arguments (one valid JSON delta).
-  const closeLiveTool = (tb) => {
-    if (!tb || !tb.started || tb.closed) return;
-    if (tb.rawArgs.length) {
-      outputChars += tb.rawArgs.length;
-      writeEvent('content_block_delta', {
-        type: 'content_block_delta',
-        index: tb.index,
-        delta: { type: 'input_json_delta', partial_json: safeStringify(repairJson(tb.rawArgs)) },
-      });
-    }
-    writeEvent('content_block_stop', { type: 'content_block_stop', index: tb.index });
     tb.closed = true;
   };
 
   const flushToolBlocks = (complete) => {
     for (const tb of toolBlocks.values()) {
-      if (tb.started) closeLiveTool(tb);
-      else if (complete) emitTool(tb);
+      if (complete && !tb.closed) emitTool(tb);
       if (tb.followingText) {
         emitText(tb.followingText);
         closeText();
@@ -1354,33 +1344,21 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
             const idx = typeof tc.index === 'number' ? tc.index : 0;
             let tb = toolBlocks.get(idx);
             if (!tb) {
-              tb = { id: tc.id || `toolu_${randomUUID()}`, name: tc.function?.name || null, rawArgs: '', followingText: '', started: false, closed: false, index: -1 };
+              tb = { id: '', name: '', rawArgs: '', followingText: '', closed: false };
               toolBlocks.set(idx, tb);
               lastTool = tb;
             }
-            if (!tb.name && tc.function?.name) tb.name = tc.function.name;
+            if (tb.closed) continue;
+            tb.id = appendToolField(tb.id, tc.id);
+            tb.name = appendToolField(tb.name, tc.function?.name);
             if (tc.function?.arguments) {
               tb.rawArgs += tc.function.arguments;
             }
-            // liveTools: once a call's arguments are already a complete JSON
-            // object, emit its tool_use block immediately. Calls whose
-            // arguments are still streaming (or truncated) stay buffered until
-            // close so a half-built call is never exposed — atomic repair
-            // safety is preserved for those.
-            if (liveTools && !tb.started && tb.name && tb.rawArgs.trim() && isCompleteJsonText(tb.rawArgs)) {
-              for (const other of toolBlocks.values()) {
-                if (other !== tb) closeLiveTool(other);
-              }
-              closeThinking();
+            // An id may arrive after the arguments. Only synthesize one at
+            // normal finish, when no more upstream fields can arrive.
+            if (liveTools && tb.id && tb.name && tb.rawArgs.trim() && isCompleteJsonText(tb.rawArgs)) {
               closeText();
-              tb.index = blockIndex++;
-              tb.started = true;
-              writeEvent('content_block_start', {
-                type: 'content_block_start',
-                index: tb.index,
-                content_block: { type: 'tool_use', id: tb.id, name: tb.name, input: {} },
-              });
-              closeLiveTool(tb);
+              emitTool(tb);
             }
           }
         }
