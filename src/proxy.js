@@ -997,7 +997,7 @@ export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent, r
       content: [],
       stop_reason: null,
       stop_sequence: null,
-      usage,
+      usage: { ...usage, output_tokens: 0 },
     },
   });
   writeEvent('ping', { type: 'ping' });
@@ -1449,6 +1449,14 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
     /** Emit a mid-stream message_delta carrying the running token estimate. */
     emitProgressUsage,
 
+    closeOnError() {
+      // Live tools close atomically. Never repair buffered arguments or emit
+      // held text on failure, and leave the terminal error to the caller.
+      finished = true;
+      closeText();
+      closeThinking();
+    },
+
     finishPartial() {
       if (!started) ensureStarted();
       flushCarry();
@@ -1586,6 +1594,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
     // would otherwise keep the Node event loop alive after claude exits).
     cancelReader();
     if (aborted) return { complete: false, aborted: true };
+    sink.closeOnError();
     throw err;
   } finally {
     if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort);
@@ -3310,6 +3319,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       if (liveCommitted) {
         // A message_start was already streamed: report the failure in place
         // instead of opening a second message.
+        liveSink.closeOnError();
         writeEvent('error', { type: 'error', error: { type: errorType, message: outcome.message } });
         writeEvent('message_stop', { type: 'message_stop' });
       } else {
