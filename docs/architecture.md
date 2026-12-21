@@ -358,9 +358,13 @@ before first output is capped by
 `OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` (default 300000), and one that
 stops progressing after output is capped by `OPENBRIDGE_SERVE_STALL_TIMEOUT_MS`
 (default 180000); both are bounded by the outer `OPENBRIDGE_SERVE_TIMEOUT_MS`
-(default 900000). `SERVE_STALLED` becomes a non-retryable 504 before headers or
-a committed `invalid_request_error` plus `message_stop` after headers, and the
-temporary OpenCode session is always deleted in `finally`.
+(default 900000). Before headers, both deadlines return HTTP 504 with
+`api_error`. The outer deadline (`SERVE_TIMEOUT`) sets `x-should-retry: true`,
+while inactivity (`SERVE_STALLED`) sets `x-should-retry: false`.
+Once even a keepalive has committed HTTP 200, neither deadline can send a
+retry header. Both close any open block and end the stream with one
+non-retryable `invalid_request_error` event followed by `message_stop`.
+The temporary OpenCode session is always deleted in `finally`.
 When a genuine quota refusal is raised, the error carries the upstream status and
 `retryAfterMs` so the proxy can show reset time and retry guidance without
 suggesting Go unless the workspace is entitled.
