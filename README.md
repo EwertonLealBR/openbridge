@@ -626,17 +626,17 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (139 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (144 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/zt90nqm" title="zt90nqm (14 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (10 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
   <a href="https://github.com/liluollk" title="liluollk (10 contributions)"><img src="assets/contributors/liluollk.svg" width="64" height="64" alt="liluollk"></a>
+  <a href="https://github.com/EwertonLealBR" title="EwertonLealBR (8 contributions)"><img src="assets/contributors/EwertonLealBR.svg" width="64" height="64" alt="EwertonLealBR"></a>
   <a href="https://github.com/Krish260653" title="Krish260653 (8 contributions)"><img src="assets/contributors/Krish260653.svg" width="64" height="64" alt="Krish260653"></a>
   <a href="https://github.com/mnhimnhi" title="mnhimnhi (5 contributions)"><img src="assets/contributors/mnhimnhi.svg" width="64" height="64" alt="mnhimnhi"></a>
   <a href="https://github.com/musaaak" title="musaaak (5 contributions)"><img src="assets/contributors/musaaak.svg" width="64" height="64" alt="musaaak"></a>
   <a href="https://github.com/Dani-Google" title="Dani-Google (4 contributions)"><img src="assets/contributors/Dani-Google.svg" width="64" height="64" alt="Dani-Google"></a>
   <a href="https://github.com/tamdt131005" title="tamdt131005 (4 contributions)"><img src="assets/contributors/tamdt131005.svg" width="64" height="64" alt="tamdt131005"></a>
   <a href="https://github.com/BalderSKY" title="BalderSKY (3 contributions)"><img src="assets/contributors/BalderSKY.svg" width="64" height="64" alt="BalderSKY"></a>
-  <a href="https://github.com/EwertonLealBR" title="EwertonLealBR (3 contributions)"><img src="assets/contributors/EwertonLealBR.svg" width="64" height="64" alt="EwertonLealBR"></a>
   <a href="https://github.com/kanalia7355" title="kanalia7355 (2 contributions)"><img src="assets/contributors/kanalia7355.svg" width="64" height="64" alt="kanalia7355"></a>
   <a href="https://github.com/mikemikimike" title="mikemikimike (2 contributions)"><img src="assets/contributors/mikemikimike.svg" width="64" height="64" alt="mikemikimike"></a>
   <a href="https://github.com/mlscpqyz" title="mlscpqyz (2 contributions)"><img src="assets/contributors/mlscpqyz.svg" width="64" height="64" alt="mlscpqyz"></a>
