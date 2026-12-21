@@ -12,6 +12,7 @@ import {
   modelIdsFromCache,
   normalizeFreePricing,
   resetOpencodeCaches,
+  selectDefaultModel,
 } from '../src/opencode.js';
 import { routeIsFreeOpencode, startProxy } from '../src/proxy.js';
 
@@ -304,4 +305,89 @@ test('live service /api/model cost array drives free classification and freeMode
   assert.equal(opencode.freeModels.has('sneaky-free'), false);
   assert.equal(routeIsFreeOpencode('opencode', 'nonstandard-zero', opencode), true);
   assert.equal(routeIsFreeOpencode('opencode', 'sneaky-free', opencode), false);
+});
+
+test('selectDefaultModel honors pricing-authoritative free status for curated ids', () => {
+  // Paid curated id must not beat an eligible free model.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'big-pickle', free: false, tools: true },
+      { id: 'custom-free', free: true, tools: true },
+    ]),
+    'custom-free',
+  );
+
+  // Paid curated id falls through to the next free curated preference.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'big-pickle', free: false, tools: true },
+      { id: 'deepseek-v4.1-flash-free', free: true, tools: true },
+      { id: 'custom-free', free: true, tools: true },
+    ]),
+    'deepseek-v4.1-flash-free',
+  );
+
+  // Non-zero pricing is authoritative even for `-free` ids or stale `free: true` flags.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'deepseek-v4.1-flash-free', pricing: { input: 1, output: 2 }, tools: true },
+      { id: 'big-pickle', free: true, pricing: { input: '3', output: '15' }, tools: true },
+      { id: 'zero-priced', pricing: { input: 0, output: 0 }, tools: true },
+    ]),
+    'zero-priced',
+  );
+
+  // Curated free models with zero pricing or omitted metadata (documented fallback)
+  // still win in preference order.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'mimo-v2.6-flash-free', tools: true },
+      { id: 'big-pickle', tools: true },
+    ]),
+    'big-pickle',
+  );
+  assert.equal(
+    selectDefaultModel([
+      { id: 'mimo-v2.6-flash-free', pricing: { input: '0', output: '0' }, tools: true },
+      { id: 'deepseek-v4.1-flash-free', cost: [{ input: 0, output: 0 }], tools: true },
+    ]),
+    'deepseek-v4.1-flash-free',
+  );
+
+  // Multiple variants with the same curated id: prefer the free variant.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'big-pickle', free: false, tools: true },
+      { id: 'big-pickle', free: true, tools: true },
+      { id: 'other-free', free: true, tools: true },
+    ]),
+    'big-pickle',
+  );
+
+  // Provider-prefixed variant with modelId honors free status and returns entry id.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'paid-provider/big-pickle', modelId: 'big-pickle', free: false, tools: true },
+      { id: 'opencode/big-pickle', modelId: 'big-pickle', free: true, tools: true },
+    ]),
+    'opencode/big-pickle',
+  );
+
+  // Paid `-free` model must not receive the Tier-2 `-free` bonus over a real free model.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'sneaky-free', free: false, tools: true },
+      { id: 'plain-zero', pricing: { input: 0, output: 0 }, tools: true },
+    ]),
+    'plain-zero',
+  );
+
+  // No-free fallback: still deterministically returns an eligible model when all are paid.
+  assert.equal(
+    selectDefaultModel([
+      { id: 'claude-sonnet-4-5', free: false, tools: true },
+      { id: 'gpt-5', free: false, tools: true },
+    ]),
+    'claude-sonnet-4-5',
+  );
 });

@@ -803,24 +803,41 @@ export function mergeModelLists(cacheModels, liveModels) {
 
 const CODE_COMPLETION_MODEL_RE = /(starcoder|bigcode|codegen|code-completion|code_completion|bladecoder)/i;
 
+/**
+ * Determine whether a catalog entry counts as free for automatic default
+ * selection. Pricing metadata is authoritative when present; otherwise an
+ * explicit boolean `free` flag is authoritative, falling back to documented
+ * name heuristics only when neither pricing nor `free` is supplied.
+ */
+function isFreeForDefaultSelection(m) {
+  if (!m || typeof m !== 'object') return false;
+  const pricing = normalizeFreePricing(m);
+  if (pricing.known) return pricing.free;
+  if (typeof m.free === 'boolean') return m.free;
+  return isFreeOpencodeModel(m.modelId || m.id, m);
+}
+
 /** Pick a reliable free tool-capable coding model from a catalog. */
 export function selectDefaultModel(models) {
   const all = (models || []).filter((m) => m && typeof m === 'object');
   const list = all.filter((m) => m.tools !== false);
   const pool = (list.length ? list : all).filter((m) => !CODE_COMPLETION_MODEL_RE.test(String(m.modelId || m.id || '')));
   if (!pool.length) return null;
-  // Tier 1: curated free coding models always win when present, in preference order.
+  // Tier 1: curated free coding models win in preference order, but only when
+  // pricing/free metadata authorizes them as free (never an explicitly paid entry).
   for (const id of FREE_MODEL_PREFERENCE) {
-    if (pool.some((m) => m.id === id)) return id;
+    const match = pool.find((m) => (m.id === id || m.modelId === id) && isFreeForDefaultSelection(m));
+    if (match) return match.id;
   }
   // Tier 2: score the rest — free, tool-capable, coding-flavored ids first.
   let best = null;
   let bestScore = -Infinity;
   pool.forEach((m, idx) => {
     const id = (m.id || '').toLowerCase();
+    const free = isFreeForDefaultSelection(m);
     let score = -idx; // stable: earlier catalog entry wins ties
-    if (m.free) score += 500;
-    if (/-free$/.test(id)) score += 200;
+    if (free) score += 500;
+    if (free && /-free$/.test(id)) score += 200;
     if (/(coder|code|flash|glm|deepseek|minimax|kimi|qwen|pickle|beam)/.test(id)) score += 20;
     if (m.tools === true) score += 5;
     if (score > bestScore) {
