@@ -1208,6 +1208,62 @@ test('integration: upstream error object mid-stream becomes an Anthropic error e
   assert.ok(!events.some((e) => e.event === 'message_delta'));
 });
 
+test('SSE joins split tool names and ids without duplicating repeated fields', async () => {
+  const raw = [
+    { index: 0, function: { name: 'co', arguments: '{"n":' } },
+    { index: 1, id: 'call_', function: { name: 'read', arguments: '{"file":"' } },
+    { index: 1, id: 'b', function: { name: 'read', arguments: 'ação' } },
+    { index: 1, id: 'call_b', function: { name: 'read', arguments: '"}' } },
+    { index: 0, id: 'call_a', function: { name: 'de', arguments: '1}' } },
+  ].map((call) => sse({ choices: [{ delta: { tool_calls: [call] } }] })).join('');
+  for (const liveTools of [true, false]) {
+    const events = [];
+    await bridgeOpenaiStreamToAnthropic(
+      new Response(raw + 'data: [DONE]\n\n').body, (_, e) => events.push(e), () => {}, { liveTools },
+    );
+    const a = ['call_a', 'code', { n: 1 }];
+    const b = ['call_b', 'read', { file: 'ação' }];
+    const blocks = events.filter((e) => e.type.startsWith('content_block_'));
+    assert.deepEqual(blocks.map((e) => e.index), [0, 0, 0, 1, 1, 1]);
+    const calls = [0, 3].map((i) => {
+      const { id, name } = blocks[i].content_block;
+      assert.equal(blocks[i + 2].type, 'content_block_stop');
+      return [id, name, JSON.parse(blocks[i + 1].delta.partial_json)];
+    });
+    assert.deepEqual(calls, liveTools ? [b, a] : [a, b]);
+  }
+});
+
+test('SSE waits for a late tool id even when arguments are complete', async () => {
+  const raw = sse({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'list', arguments: '{}' } }] } }] });
+  for (const id of ['call_late', null]) {
+    const late = id ? sse({ choices: [{ delta: { tool_calls: [{ index: 0, id }] } }] }) : '';
+    const events = [];
+    await bridgeOpenaiStreamToAnthropic(
+      new Response(raw + late + 'data: [DONE]\n\n').body, (_, e) => events.push(e), () => {}, { liveTools: true },
+    );
+    const starts = events.filter((e) => e.content_block?.type === 'tool_use');
+    assert.equal(starts.length, 1);
+    if (id) assert.equal(starts[0].content_block.id, id);
+    else assert.match(starts[0].content_block.id, /^toolu_/);
+  }
+});
+
+test('SSE truncation keeps a complete live tool and drops its unfinished sibling', async () => {
+  const raw = sse({ choices: [{ delta: { tool_calls: [
+    { index: 0, id: 'call_a', function: { name: 'read', arguments: '{"file":' } },
+    { index: 1, id: 'call_b', function: { name: 'list', arguments: '{}' } },
+  ] } }] });
+  const events = [];
+  const result = await bridgeOpenaiStreamToAnthropic(
+    new Response(raw).body, (_, e) => events.push(e), () => {}, { liveTools: true, requireFinish: true },
+  );
+  assert.equal(result.complete, false);
+  assert.equal(result.nextIndex, 1);
+  assert.deepEqual(events.filter((e) => e.content_block).map((e) => e.content_block.id), ['call_b']);
+  assert.ok(!events.some((e) => e.type === 'message_stop'));
+});
+
 test('SSE error closes text after a live tool exactly once and never repairs a partial tool', async () => {
   const tool = (index, args) => ({ index, id: 'call_' + index, function: { name: 'lookup', arguments: args } });
   for (const args of ['{}', '{"key":']) {

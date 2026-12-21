@@ -4356,14 +4356,20 @@ export async function serveChat({
     };
     let streamKey = null;
     let textEmitted = 0;
+    let textForwarded = 0;
     let reasoningEmitted = 0;
     const emittedToolParts = new Set();
+    // Returns true only when the callback accepted the event. Callers advance
+    // their emitted counters on success only, so a throwing callback leaves the
+    // delta pending and the next poll re-sends it (at-least-once delivery).
     const notify = (event) => {
-      if (typeof onProgress !== 'function') return;
+      if (typeof onProgress !== 'function') return true;
       try {
         onProgress(event);
+        return true;
       } catch (err) {
         log(`[openbridge] opencode serve progress callback failed: ${err.message}`);
+        return false;
       }
     };
     const emitProgress = (ordered) => {
@@ -4375,6 +4381,7 @@ export async function serveChat({
       if (key !== streamKey) {
         streamKey = key;
         textEmitted = 0;
+        textForwarded = 0;
         reasoningEmitted = 0;
         emittedToolParts.clear();
       }
@@ -4382,8 +4389,7 @@ export async function serveChat({
       const reasoning = rawAssistantReasoning(newest);
       if (reasoning.length > reasoningEmitted) {
         const delta = reasoning.slice(reasoningEmitted);
-        reasoningEmitted = reasoning.length;
-        notify({ type: 'thinking', delta });
+        if (notify({ type: 'thinking', delta })) reasoningEmitted = reasoning.length;
       }
       // 2) internal tool steps (opencode built-in tools), deduplicated per state.
       // Bridge MCP calls (`openbridge_*`) are delivered as real tool_use
@@ -4394,21 +4400,25 @@ export async function serveChat({
         if (info.name.startsWith(`${SERVE_BRIDGE_SERVER_NAME}_`)) return;
         const partKey = `${info.id}:${info.state}`;
         if (emittedToolParts.has(partKey)) return;
-        emittedToolParts.add(partKey);
-        notify({ type: 'tool', name: info.name, state: info.state, input: info.input });
+        if (notify({ type: 'tool', name: info.name, state: info.state, input: info.input })) {
+          emittedToolParts.add(partKey);
+        }
       });
       // 3) visible text.
+      // onText has its own cursor: a failed onProgress retry must not replay
+      // the same text to onText, which already received it.
       const text = rawAssistantText(newest);
       if (text.length > textEmitted) {
         const delta = text.slice(textEmitted);
-        textEmitted = text.length;
-        notify({ type: 'text', delta });
-        if (typeof onText === 'function') {
-          try {
-            onText(delta);
-          } catch (err) {
-            log(`[openbridge] opencode serve progress callback failed: ${err.message}`);
-          }
+        if (notify({ type: 'text', delta })) textEmitted = text.length;
+      }
+      if (typeof onText === 'function' && text.length > textForwarded) {
+        const delta = text.slice(textForwarded);
+        try {
+          onText(delta);
+          textForwarded = text.length;
+        } catch (err) {
+          log(`[openbridge] opencode serve progress callback failed: ${err.message}`);
         }
       }
     };
