@@ -18,7 +18,7 @@ test('launch settings merge statusLine with model precedence and cleanup', async
   assert.equal(statusLine.type, 'command');
   assert.match(statusLine.command, /statusline\.js/);
   assert.match(statusLine.command, /http:\/\/127\.0\.0\.1:1234\/s\/token/);
-  assert.match(statusLine.command, /--tab "a1b2"/);
+  assert.match(statusLine.command, /--tab ["']a1b2["']/);
 
   const launch = createLaunchSettings({
     model: 'claude-code/p/m',
