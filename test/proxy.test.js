@@ -3029,7 +3029,9 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   const freshSettingsPath = freshArgs[freshSettingsIdx + 1];
   assert.ok(freshSettingsPath.startsWith(join(cacheHome, 'openbridge')), 'settings file lives under cache/openbridge');
   assert.match(freshSettingsPath, /launch-settings-\d+-\d+[\\/]settings\.json$/);
-  assert.deepEqual(JSON.parse(await readFile(copyFile, 'utf8')), {}, 'fresh modern sessions do not override saved /model with --settings model');
+  const freshSettings = JSON.parse(await readFile(copyFile, 'utf8'));
+  assert.equal(freshSettings.model, undefined, 'fresh modern sessions do not override saved /model with --settings model');
+  assert.ok(freshSettings.statusLine?.command?.includes('/s/'), 'fresh session installs scoped statusLine');
   await assert.rejects(access(freshSettingsPath), 'temporary launch settings cleaned up on exit');
   await assert.rejects(access(dirname(freshSettingsPath)), 'dedicated launch settings directory cleaned up on exit');
   const afterFresh = JSON.parse(await readFile(userSettings, 'utf8'));
@@ -3065,7 +3067,9 @@ test('launch settings: isolated --settings file, fresh/resume seeds, settings.js
   const resumedSettingsIdx = resumedArgs.indexOf('--settings');
   assert.ok(resumedSettingsIdx >= 0);
   const resumedSettingsPath = resumedArgs[resumedSettingsIdx + 1];
-  assert.deepEqual(JSON.parse(await readFile(copyFile, 'utf8')), { model: 'claude-code/nvidia/glm-5.3' });
+  const resumedSettings = JSON.parse(await readFile(copyFile, 'utf8'));
+  assert.equal(resumedSettings.model, 'claude-code/nvidia/glm-5.3');
+  assert.ok(resumedSettings.statusLine?.command?.includes('/s/'));
   await assert.rejects(access(resumedSettingsPath), 'resumed launch settings cleaned up');
   assert.match(resumed.stderr, /Resumed Session · Restored: claude-code\/nvidia\/glm-5\.3/);
 });
@@ -5637,7 +5641,8 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
   const bare = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '--resume'], { env, encoding: 'utf8', timeout: 60000 });
   assert.equal(bare.status, 0, bare.stderr);
   const bareData = JSON.parse(await readFile(outFile, 'utf8'));
-  assert.deepEqual(bareData.settings, {});
+  assert.equal(bareData.settings.model, undefined);
+  assert.ok(bareData.settings.statusLine?.command?.includes('/s/'));
   assert.ok(!bareData.args.includes('--model'));
   assert.equal(bareData.env.model, undefined);
   assert.equal(bareData.env.defaultModel, 'claude-code/opencode/big-pickle');
@@ -5646,7 +5651,8 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
   const explicitResume = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '--resume', sid, '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
   assert.equal(explicitResume.status, 0, explicitResume.stderr);
   const expData = JSON.parse(await readFile(outFile, 'utf8'));
-  assert.deepEqual(expData.settings, { model: 'claude-code/google/gemini-2.5-pro' });
+  assert.equal(expData.settings.model, 'claude-code/google/gemini-2.5-pro');
+  assert.ok(expData.settings.statusLine?.command?.includes('/s/'));
   assert.equal(expData.env.model, undefined, 'explicit resume does not lock ANTHROPIC_MODEL');
   assert.equal(expData.env.defaultModel, 'claude-code/google/gemini-2.5-pro');
   assert.equal(expData.env.sonnet, 'claude-code/google/gemini-2.5-pro');
@@ -5656,7 +5662,8 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
   const override = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), '-m', 'opencode/big-pickle', 'claude', '--resume', sid, '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
   assert.equal(override.status, 0, override.stderr);
   const ovrData = JSON.parse(await readFile(outFile, 'utf8'));
-  assert.deepEqual(ovrData.settings, { model: 'claude-code/opencode/big-pickle' });
+  assert.equal(ovrData.settings.model, 'claude-code/opencode/big-pickle');
+  assert.ok(ovrData.settings.statusLine?.command?.includes('/s/'));
   assert.equal(ovrData.env.model, 'claude-code/opencode/big-pickle');
   assert.equal(ovrData.env.defaultModel, 'claude-code/opencode/big-pickle');
 
@@ -5667,7 +5674,8 @@ test('cli resume modes: bare --resume omits model seed, -m overrides resume, and
   const savedFresh = spawnSync(process.execPath, [join(PROJECT_ROOT, 'bin', 'cli.js'), 'claude', '-p', 'hi'], { env, encoding: 'utf8', timeout: 60000 });
   assert.equal(savedFresh.status, 0, savedFresh.stderr);
   const savedFreshData = JSON.parse(await readFile(outFile, 'utf8'));
-  assert.deepEqual(savedFreshData.settings, {}, 'fresh modern launch does not override /model with --settings');
+  assert.equal(savedFreshData.settings.model, undefined, 'fresh modern launch does not override /model with --settings');
+  assert.ok(savedFreshData.settings.statusLine?.command?.includes('/s/'));
   assert.ok(!savedFreshData.args.includes('--model'));
   assert.equal(savedFreshData.env.model, undefined, 'fresh launch does not lock ANTHROPIC_MODEL');
   assert.equal(savedFreshData.env.defaultModel, 'claude-code/google/gemini-2.5-pro');

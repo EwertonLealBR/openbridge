@@ -26,7 +26,7 @@ CLI (for end-to-end checks).
 git clone https://github.com/d-kavinraja/openbridge.git
 cd openbridge
 npm install          # no runtime deps; creates/refreshes the lockfile state
-npm link             # optional: puts `openbridge` on PATH
+npm link --force     # optional: puts `openbridge` on PATH
 ```
 
 There is no build step. `npm install` is only needed for the npm metadata and
@@ -51,23 +51,28 @@ node --test --test-name-pattern="failover" test/proxy.test.js
 ## Project layout
 
 ```
-bin/cli.js          CLI surface, preflight, proxy startup, child launch
-src/opencode.js     OpenCode discovery, catalog, credentials, session state
-src/proxy.js        HTTP server, Anthropic ⇄ OpenAI translation, SSE, routing
-src/runner.js       claude executable discovery, env/settings, signal forwarding
-src/spawn.js        safe cross-platform spawning (no shell:true + args)
-src/ui.js           banner, preflight UI, color/TTY degradation
-src/version.js      single package-version read
-test/proxy.test.js  dependency-free node:test suite
-docs/               architecture and troubleshooting
-website/            GitHub Pages site (static HTML/CSS/JS)
-assets/             logos and the demo GIF
-scripts/            asset generation (not shipped in the tarball)
+bin/cli.js               CLI surface, preflight, proxy startup, child launch
+bin/statusline.js        live context statusLine helper
+src/opencode.js          OpenCode discovery, catalog, credentials, session state, serve bridge
+src/proxy.js             HTTP server, Anthropic ⇄ OpenAI translation, SSE, routing
+src/runner.js            claude executable discovery, env/settings, signal forwarding
+src/context.js           context metadata, usage normalization, reserve/guard helpers
+src/context-resolver.js  live catalog context lookup with refresh/cooldown
+src/context-tracker.js   in-memory per-tab context usage tracker
+src/serve-tool-bridge.js MCP tool bridge for opencode serve models
+src/spawn.js             safe cross-platform spawning (no shell:true + args)
+src/ui.js                banner, preflight UI, color/TTY degradation
+src/version.js           single package-version read
+test/*.test.js           dependency-free node:test suites
+docs/                    installation, architecture, troubleshooting
+website/                 GitHub Pages site (React + Vite + Tailwind CSS v4)
+assets/                  logos and the demo GIF
+scripts/                 asset generation and syntax lint (not shipped in the tarball)
 ```
 
-Only `bin/`, `src/`, `README.md`, and `LICENSE` ship in the tarball attached
-to GitHub Releases. Anything under `assets/`, `docs/`, `scripts/`, `test/`, or
-`website/` stays in the repo.
+Only `bin/`, `src/`, `README.md`, `LICENSE`, and `package.json` ship in the
+tarball attached to GitHub Releases. Anything under `assets/`, `docs/`,
+`scripts/`, `test/`, or `website/` stays in the repo.
 
 ## Coding style
 
@@ -90,7 +95,7 @@ Most providers need no proxy change:
    `MY_PROVIDER_API_KEY` for `my-provider`.
 2. Add its priority to `PROVIDER_PRIORITY` if it should be considered for the
    default route.
-3. Add a discovery/failover test in `test/proxy.test.js`.
+3. Add a discovery/failover test under `test/` (for example `test/proxy.test.js`).
 4. Document the provider in `README.md` if it needs special setup.
 
 If the provider is not OpenAI-compatible, add a translator in `src/proxy.js` and
@@ -124,9 +129,10 @@ reason, then implement the smallest fix.
 
   This requires Python 3 with Pillow and `ffmpeg` on PATH. Copy the result to
   `website/assets/demo.gif` if you changed the site demo.
-- The website is plain HTML/CSS/JS with no build step. Open
-  `website/index.html` directly, or run any static server, and check light/dark
-  themes, keyboard focus, and reduced-motion behavior.
+- The website is a React + Vite + Tailwind CSS v4 app. From `website/`, run
+  `npm install`, then `npm run dev`, `npm run typecheck`, and `npm run build`.
+  The Pages workflow deploys `website/dist` after prerendering. Check light/dark
+  themes, keyboard focus, and reduced-motion behavior in a browser.
 
 ## Commits
 
@@ -147,7 +153,7 @@ Keep each commit focused. Do not rewrite unrelated code in a bug-fix PR.
 Before opening a PR:
 
 - [ ] `npm run lint:syntax` passes.
-- [ ] `npm test` passes (69+ tests, zero cancelled).
+- [ ] `npm test` passes (zero failures/cancelled tests; POSIX-only tests may skip on Windows).
 - [ ] New behavior has tests, including the failure path.
 - [ ] Docs are updated for user-visible changes.
 - [ ] No secrets, tokens, or machine-specific paths are included.
@@ -162,15 +168,16 @@ a regression test before merging.
 
 Maintainers only:
 
-1. Update `CHANGELOG` notes (or the GitHub release body) and the version in
-   `package.json`.
+1. Bump the version in `package.json` (and any matching version strings such as
+   `website/index.html`) and draft release notes if needed.
 2. Run `npm run lint:syntax && npm test`.
 3. Tag and push: `git tag v0.x.y && git push origin v0.x.y`.
 4. The release workflow runs syntax checks and tests, verifies the tag matches
    `package.json`, packs the tarball, and creates the GitHub Release with the
-   tarball attached. npm registry publishing is currently disabled because
-   npm rejects the unscoped `openbridge` package name as too similar to
-   existing packages; revisit with a scoped or renamed package later.
+   tarball attached and generated release notes. npm registry publishing is
+   currently disabled because npm rejects the unscoped `openbridge` package name
+   as too similar to existing packages; revisit with a scoped or renamed package
+   later.
 5. Pages deploys automatically from `website/` on `main`.
 
 Workflow action SHA pinning is tracked separately in issue #31.

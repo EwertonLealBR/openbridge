@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | Yes |
-| < 0.1 | No |
+| 0.2.x | Yes |
+| < 0.2 | No |
 
 OpenBridge is pre-1.0. Security fixes land on the latest release line.
 
@@ -58,10 +58,12 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
 - **Provider responses are untrusted.** Text, tool arguments, and streaming
   frames are parsed defensively. Tool-call JSON is repaired before it reaches
   Claude Code; malformed input must produce an error, not code execution.
-- **The local proxy is unauthenticated beyond a local token.** It binds to
-  loopback and lives only for the child process. Other local processes running as
-  the same user could reach it, just as they could reach any loopback service.
-  Do not expose the port through a tunnel or reverse proxy.
+- **The local loopback proxy has no separate authentication layer.** It binds
+  only to `127.0.0.1` and lives only for the child process; OpenBridge passes a
+  local placeholder token to Claude Code, but other local processes running as
+  the same user could still reach the loopback port, just as they could reach
+  any loopback service. Do not expose the port through a tunnel or reverse
+  proxy.
 - **The child process is trusted.** `claude` comes from `PATH`, `CLAUDE_PATH`, or
   a standard npm install. A malicious executable earlier on `PATH` is outside the
   model; verify your `PATH` if you are in a shared environment.
@@ -108,7 +110,7 @@ Out of scope:
 Release tarballs are built from tagged commits by the release workflow and
 attached to GitHub Releases. npm registry publishing is currently disabled, so
 releases are distributed through GitHub Releases and the repository only. The
-tarball contains only `bin/`, `src/`, `README.md`, and `LICENSE`; verify with
-`npm run pack:check`. Workflow actions currently use mutable version tags
+tarball contains only `bin/`, `src/`, `README.md`, `LICENSE`, and `package.json`;
+verify with `npm run pack:check`. Workflow actions currently use mutable version tags
 (e.g. `@v4`, `@v2`) rather than pinned commit SHAs, so releases are not yet
 supply-chain-hardened; action SHA pinning is tracked in issue #31.
