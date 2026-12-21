@@ -254,7 +254,14 @@ at that point, estimating missing input from the request and starting missing
 output at zero. The proxy keeps the latest reported value for each count,
 including zeroes and usage-only chunks after `finish_reason`. The final
 `message_delta` reports those totals. Buffered streams and JSON completions
-converted to SSE have the full counts available for both events.
+converted to SSE start with input and cache counts and zero output tokens.
+The final delta carries the full output count. Treat usage as cumulative.
+
+On the serve lane a `message_delta` with a null `stop_reason` is a progress
+estimate. Replace the running count and keep reading content. Only a non-null
+stop reason signals the final delta. If a translated stream fails mid-block,
+the bridge closes the open text or thinking block before `error` and
+`message_stop`. Unfinished tool arguments stay buffered and are discarded.
 
 Cache reads (`cached_tokens`) and writes (`cache_write_tokens`) in
 `prompt_tokens_details` are deducted from `prompt_tokens` and reported as
