@@ -126,6 +126,7 @@ test('--list count, entries, collision winner, and --favorites match /v1/models'
     fullServed.data.map((m) => m.id),
   );
   assert.match(parsedFull.rows[0], /^claude-code\/alpha\/alpha-x — Canonical X$/);
+  assert.match(fullList.stdout, /\+ alpha \(connected\) — 3 models \(/);
   assert.match(fullList.stderr, /model id collision for claude-code\/alpha\/alpha-x: keeping alpha\/alpha-x/);
 
   const overrideServed = await fetchServed({ provider: 'alpha', modelId: 'claude-code/alpha-x' });

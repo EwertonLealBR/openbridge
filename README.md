@@ -228,7 +228,8 @@ openbridge favorites remove google/gemini-2.5-flash
 Favorites are deduplicated case-insensitively and capped at 50 entries;
 `pin` validates the target against the connected, routable catalog and reports
 unknown models with a non-zero exit. `--list` marks favorites with `[favorite]`
-and lists them first; `--favorites` filters `--list` to favorites only. Set
+and lists them first; `--favorites` filters `--list` to favorites only and exits
+non-zero with a message when no favorite matches the current catalog. Set
 `OPENBRIDGE_PREFER_FAVORITES=1` to make auto-selection prefer the first
 routable favorite when no explicit model or configured default is present.
 `GET /v1/models` exposes `is_favorite` and accepts `favorite=true|false`.
@@ -283,7 +284,7 @@ Claude Code.
 | `-p, --provider <name>` | Provider for the initial default, or the only provider shown with `--list` (for example, `openrouter`, `google`, or `nvidia`) |
 | `--haiku-model <id>` | Model for Claude Code's lightweight/background calls |
 | `--list` | List chat-capable models, then exit |
-| `--favorites` | With `--list`, show only favorite/pinned models |
+| `--favorites` | With `--list`, show only favorite/pinned models (exits non-zero when none match) |
 | `--refresh` | Force-refresh the live OpenCode catalog (and `opencode models --refresh` when offline fallback is used) |
 | `--verbose` | Log routing and translation to stderr (never stdout) |
 | `-h, --help` | Help |
