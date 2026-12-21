@@ -40,6 +40,9 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
 - Reads OpenCode configuration and credentials (`auth.json`, `opencode.json[c]`,
   provider environment variables) to make requests the user already authorized.
 - Starts an HTTP server bound to `127.0.0.1` on an OS-assigned port.
+- Starts an in-process loopback MCP tool bridge for `opencode serve` models so
+  Claude Code's declared tools can be returned as tool calls without executing
+  them inside OpenCode.
 - Spawns the `claude` executable and, when needed, `opencode serve`.
 - Writes session model pins to `~/.cache/openbridge/state.json` (honours
   `XDG_CACHE_HOME`). This file contains session ids and model ids, **not**
@@ -64,6 +67,15 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
   the same user could still reach the loopback port, just as they could reach
   any loopback service. Do not expose the port through a tunnel or reverse
   proxy.
+- **The MCP tool bridge is loopback-only and metadata-scoped.** Its in-process
+  HTTP server binds `127.0.0.1` for the life of the proxy, publishes only the
+  Claude Code tools declared for the active turn, never executes a tool itself,
+  scopes `tools/list`/`tools/call` by OpenCode `ai.opencode/sessionID` metadata,
+  binds detach to the active registration, and caps pending calls per session.
+  Session scoping relies on OpenCode-injected metadata rather than a separate
+  auth token, so a same-user local process that learns the bridge URL can reach
+  it (the same trust boundary as the proxy). Bridge authentication/fail-open
+  hardening is tracked in #2.
 - **The child process is trusted.** `claude` comes from `PATH`, `CLAUDE_PATH`, or
   a standard npm install. A malicious executable earlier on `PATH` is outside the
   model; verify your `PATH` if you are in a shared environment.

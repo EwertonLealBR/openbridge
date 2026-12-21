@@ -134,18 +134,22 @@ For each request the proxy decides between:
 1. **`opencode serve` lane** — every provider owned by OpenCode's `opencode`
    integration (`opencode` free models, `console-*`, entitled `opencode-go`,
    and live providers exposed by the local OpenCode service) runs through the
-   local OpenCode service session API. `serveChat` creates a plain session (`{ title: 'openbridge' }`, no
-   deny-all permission rules), pins the model, sends a `msg_`-idempotent
-   prompt containing the bounded full conversation history, system instructions
-   and client tool definitions, auto-rejects unexpected OpenCode built-in tool
-   permissions, and polls the terminal `idle` state. Long prompts keep the
-   newest user turn and capped instruction reminders; trailing system entries
-   become separate capped reminders and oversized tool descriptions/schemas
-   degrade before the user instruction is clipped. Two-phase inactivity caps
-   (first progress and post-progress) fail stalled runs with `SERVE_STALLED`
-   rather than hanging, while cleaning up the temporary session. The response
-   `model` reports the model actually served by OpenCode, and upstream
-   401/403/404 idle errors propagate so normal auth/model failover can run.
+   local OpenCode service session API. `serveChat` creates a session with the
+   hidden `openbridge` bridge agent when the native MCP tool bridge is active,
+   or a plain session (`{ title: 'openbridge' }`, no deny-all permission rules)
+   for free models/fallback paths. It pins the model, registers the turn's
+   declared Claude Code tools with the bridge, sends a `msg_`-idempotent prompt
+   containing the bounded full conversation history, system instructions and
+   (on the prompt-tag fallback) client tool definitions, auto-rejects unexpected
+   OpenCode built-in tool permissions, and polls the terminal `idle` state.
+   Long prompts keep the newest user turn and capped instruction reminders;
+   trailing system entries become separate capped reminders and oversized tool
+   descriptions/schemas degrade before the user instruction is clipped.
+   Two-phase inactivity caps (first progress and post-progress) fail stalled
+   runs with `SERVE_STALLED` rather than hanging, while cleaning up the
+   temporary session. The response `model` reports the model actually served by
+   OpenCode, and upstream 401/403/404 idle errors propagate so normal
+   auth/model failover can run.
 2. **Provider-native lane** — third-party providers call their own
    OpenAI-compatible (`/chat/completions`) or Anthropic-compatible (`/messages`)
    endpoint with a real user credential. `openai-responses` and
@@ -155,6 +159,31 @@ For each request the proxy decides between:
    and `x-stainless-*` headers and default `anthropic-version: 2023-06-01` for
    both `x-api-key` and bearer auth when the client omits it; client-supplied
    values win. Stream truncation retries once through `opencode serve`.
+
+### MCP tool bridge for opencode serve
+
+When the route is not a free `opencode` model, `src/serve-tool-bridge.js` runs
+an in-process loopback MCP server. `startOpencodeServer` merges
+`mcp.servers.openbridge` and the hidden `openbridge` agent into
+`OPENCODE_CONFIG_CONTENT` while preserving user config; the agent denies Code
+Mode (`execute`) and allows only `openbridge_*` tools. Built-in OpenCode tools
+stay at the default `ask` permission and are auto-rejected
+(`SERVE_PERMISSION_REJECTED`) so only Claude Code executes tools. `serveChat`
+creates the session with `{ agent: 'openbridge' }` (falling back to a plain
+session and prompt-tag tools if the agent is rejected or config cannot be
+merged), registers only the turn's declared tools, and forwards calls as
+Anthropic `tool_use` blocks. The bridge never executes a tool: `tools/call`
+requires a tool declared on the matching session; `tools/list` is scoped by
+`ai.opencode/sessionID` metadata (falling back to the single active turn only
+when metadata is absent); detach is identity-bound; pending responses are
+keyed by held HTTP response so duplicate JSON-RPC IDs settle independently and
+are capped at 64 per session with disconnect release. Free `opencode` models,
+invalid/non-object `OPENCODE_CONFIG_CONTENT`, older/injected serve builds, and
+markup-only models use the prompt-tag `<openbridge_tool_call>` fallback. The
+bridge trusts loopback and OpenCode-provided session metadata rather than
+separate authentication: another same-user local process that learns the
+bridge URL can reach it, the same trust boundary as the proxy; bridge
+authentication/fail-open hardening is tracked in #2.
 
 Genuine quota refusals return `429 rate_limit_error` with integer `retry-after`,
 `x-should-retry: false`, a human-readable reset time, and honest retry guidance.
@@ -468,8 +497,9 @@ Windows.
   should be preferred during default route selection.
 - **New wire format:** add a translator in `src/proxy.js` and select it in the
   request/response path; keep the Anthropic surface stable.
-- **New UI:** keep the `src/ui.js` degradation contract (TTY, `NO_COLOR`,
-  `OPENBRIDGE_NO_UI`, print mode) so automation never receives ANSI noise.
+- **New UI:** keep the `src/ui.js` / `src/banner.js` degradation contract (TTY,
+  `NO_COLOR`, `OPENBRIDGE_NO_UI`, print mode) so automation never receives ANSI
+  noise.
 
 ## Design constraints
 

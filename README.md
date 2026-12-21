@@ -623,6 +623,7 @@ src/context-resolver.js  live catalog context lookup with refresh/cooldown
 src/context-tracker.js   in-memory per-tab context usage tracker
 src/serve-tool-bridge.js MCP tool bridge for opencode serve models
 src/spawn.js             safe cross-platform spawning
+src/banner.js            startup wordmark/arch banner and ANSI fallbacks
 test/*.test.js           dependency-free node:test suites
 docs/                    installation, architecture, troubleshooting
 website/                 GitHub Pages site (React + Vite + Tailwind)
