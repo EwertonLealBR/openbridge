@@ -276,11 +276,12 @@ Two failure modes are handled explicitly:
   are buffered until the upstream stream finishes. Nothing is emitted to the
   client until a complete answer exists, so a dropped stream cannot inject a
   half sentence into Claude Code's screen.
-- **Foreground requests** stream text live until the first tool call. Tool
-  arguments can arrive in fragments interleaved with other calls. JSON repair
-  needs the complete input, so the bridge holds each tool and the text that
-  follows it until the stream finishes. It emits blocks in first-seen order,
-  assigning an index only when a block opens. On truncation it drops unfinished
+- **Foreground requests** track each OpenAI tool index independently. The
+  bridge joins name and ID fragments, ignoring exact repeats of the field
+  assembled so far. A live tool emits once it has an ID, a name and complete
+  JSON arguments, even if an earlier call is still pending. At normal finish,
+  remaining tools flush in first-seen order with argument repair and a
+  generated ID if needed. On truncation the bridge drops unfinished
   tools, emits the buffered text and retries through `serveChat` at the next
   consecutive index. It surfaces an error if that recovery also fails.
 
