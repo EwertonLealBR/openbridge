@@ -572,6 +572,59 @@ test('serveChat forwards reasoning and internal tool parts via onProgress before
   assert.equal(events.filter((e) => e.type === 'tool').length, 2, 'unchanged tool state is not repeated across polls');
 });
 
+test('serveChat re-sends a text delta whose onProgress callback threw', async () => {
+  const polls = [
+    sseParts([{ type: 'text', text: 'Here is' }]),
+    sseParts([{ type: 'text', text: 'Here is the answer.' }], { idle: true, completed: true }),
+  ];
+  let pollsMade = 0;
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') return jsonResponse({ data: { id: 'ses_throw' } });
+    if (u.pathname.endsWith('/model') || u.pathname.endsWith('/prompt')) return jsonResponse({ data: {} });
+    if (u.pathname.endsWith('/permission')) return jsonResponse({ data: [] });
+    if (u.pathname.endsWith('/message') && method === 'GET') {
+      const frame = polls[Math.min(pollsMade, polls.length - 1)];
+      pollsMade += 1;
+      return jsonResponse({ data: frame });
+    }
+    if (method === 'DELETE') return jsonResponse({});
+    return jsonResponse({}, 404);
+  };
+  const delivered = [];
+  const forwarded = [];
+  let failNext = true;
+  const answer = await serveChat({
+    server: { url: 'http://serve.test', password: 'pw' },
+    modelId: 'iceman-free',
+    body: { messages: [{ role: 'user', content: 'hi' }] },
+    fetchImpl,
+    pollMs: 1,
+    timeoutMs: 5000,
+    onProgress: (event) => {
+      if (event.type !== 'text') return;
+      if (failNext) {
+        failNext = false;
+        throw new Error('consumer went away');
+      }
+      delivered.push(event.delta);
+    },
+    onText: (delta) => forwarded.push(delta),
+  });
+  assert.equal(answer.text, 'Here is the answer.');
+  assert.equal(
+    delivered.join(''),
+    'Here is the answer.',
+    'a throwing progress callback must not drop text deltas',
+  );
+  assert.equal(
+    forwarded.join(''),
+    'Here is the answer.',
+    'a retried onProgress delta must not be replayed to onText',
+  );
+});
+
 test('serve lane emits message_start + thinking_delta before visible text arrives', async (t) => {
   const sessions = [
     [
