@@ -9703,3 +9703,49 @@ test('mergeDiscoveryAuth keeps local auth when service credential has no usable 
   assert.equal(live.authSources.opencode, 'service');
   assert.equal(live.auth.opencode.access, 'live-service-token-999');
 });
+
+test('a failed session-pin save is not counted as persisted and is retried in the same turn', async (t) => {
+  const cacheHome = await mkdtemp(join(tmpdir(), 'ob-save-retry-'));
+  t.after(() => rm(cacheHome, { recursive: true, force: true }));
+  const stateEnv = { XDG_CACHE_HOME: cacheHome };
+
+  const sid = 'ffff6666-6666-4666-8666-666666666666';
+  rememberSessionModel({ sessionId: sid, provider: 'gopaid', modelId: 'glm-5.3', env: stateEnv });
+
+  const goServer = await startServer((req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { message: 'expired go key' } }));
+  });
+  t.after(() => goServer.close());
+  const googleServer = await startServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }], usage: {} }));
+  });
+  t.after(() => googleServer.close());
+
+  const saveCalls = [];
+  const proxy = await startProxy({
+    providers: new Map([
+      ['gopaid', { baseUrl: `http://127.0.0.1:${portOf(goServer)}`, token: 'bad', compat: 'openai' }],
+      ['google', { baseUrl: `http://127.0.0.1:${portOf(googleServer)}`, token: 'ok', compat: 'openai' }],
+    ]),
+    defaultRoute: { provider: 'google', modelId: 'gemini-2.5-pro' },
+    models: [
+      { id: 'gopaid/glm-5.3', provider: 'gopaid', modelId: 'glm-5.3' },
+      { id: 'google/gemini-2.5-pro', provider: 'google', modelId: 'gemini-2.5-pro' },
+    ],
+    stateEnv,
+    resumeSessionId: sid,
+    resumeMode: true,
+    // First write fails (e.g. lock timeout); the retry succeeds.
+    rememberSessionModel: (payload) => { saveCalls.push(payload); return saveCalls.length > 1; },
+  });
+  t.after(() => proxy.close());
+
+  const res = await request(proxy.port, {
+    body: { model: 'sonnet', stream: false, max_tokens: 8, metadata: { user_id: `user_session_${sid}` }, messages: [{ role: 'user', content: 'hi' }] },
+  });
+  assert.equal(res.status, 200);
+  assert.equal(saveCalls.length, 2, 'a save that returned false is retried once in the same turn');
+  assert.equal(saveCalls[1].sessionId, sid);
+});
