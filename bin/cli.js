@@ -47,7 +47,10 @@ import {
   splitModelRef,
   stripUtf8Bom,
   syncAllCatalogs,
+  syncProviderCatalog,
 } from '../src/opencode.js';
+import { createModelContextResolver } from '../src/context-resolver.js';
+import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, tabIdForToken } from '../src/context.js';
 import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
 import {
   buildClaudeEnv,
@@ -61,9 +64,13 @@ import {
   hasResumeFlag,
   contextSwitchWarning,
   contextWindowCompatibilityWarning,
+  contextWindowTip,
   missingContextWindowNote,
   resolveLaunchContextTokens,
+  buildStatusLineSettings,
+  detectClaudeStatusLine,
   readClaudeUserModel,
+  readClaudeUserSettings,
   runClaude,
   withInitialModel,
   withSettingsFile,
@@ -132,6 +139,9 @@ EXAMPLES
   openbridge --list                       # inspect the default (Zen) setup
 
 RESUMING A BRIDGED SESSION
+  Use "openbridge -m <provider>/<model> claude --resume <session-id>" (OpenBridge
+  flags before "claude") to switch models and refresh the new process's context
+  window while keeping conversation history.
   Run "openbridge claude --resume" (or "openbridge claude -r <session-id>") from
   the terminal so OpenBridge sets the local gateway environment and restores the
   session's saved model. Using /resume inside a running Claude Code session goes
@@ -157,6 +167,11 @@ ENVIRONMENT
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
   OPENBRIDGE_REFRESH=1                        request opencode models --refresh in offline/fallback catalog sync
   OPENBRIDGE_PREFER_FAVORITES=1               prefer favorite models when auto-selecting a default
+  OPENBRIDGE_CONTEXT_RESERVE_TOKENS             pre-flight context guard reserve in tokens (default relative to window)
+  OPENBRIDGE_CONTEXT_GUARD=0                    disable the pre-flight context overflow guard (enabled by default)
+  OPENBRIDGE_CONTEXT_OWN_WINDOW=1               unpinned launch uses the launch model's own context window
+  OPENBRIDGE_DISABLE_STATUSLINE=1               do not install the OpenBridge live context statusLine
+  OPENBRIDGE_STATUSLINE_OVERRIDE=1              opt in to replacing an existing Claude statusLine
   OPENBRIDGE_ZEN_API_KEY / OPENCODE_ZEN_API_KEY / OPENCODE_API_KEY  Zen credential (else OPENCODE_AUTH_CONTENT / auth.json)
   OPENCODE_GO_API_KEY                         opencode-go credential (wins over OPENCODE_API_KEY / OPENCODE_ZEN_API_KEY)
   OPENCODE_GO_BASE_URL                        opencode-go base URL override (wins over cache and OPENBRIDGE_UPSTREAM_URL)
@@ -1029,6 +1044,60 @@ async function main() {
   }
 
   const explicitModel = routes.lockModel;
+  const contextResolver = createModelContextResolver({
+    models: catalogModels,
+    refreshFn: async ({ provider }) => {
+      const combined = [];
+      try {
+        const live = await fetchOpencodeServiceCatalog({
+          discovery: install.discovery,
+          forceRefresh: true,
+          allowSpawn: false,
+          timeoutMs: 2000,
+          env: process.env,
+        });
+        if (live?.ok && Array.isArray(live.models)) {
+          combined.push(...live.models.map((m) => ({ ...m, id: m.id || `${m.provider}/${m.modelId}` })));
+        }
+      } catch { /* fall through to direct provider refresh */ }
+      const connectedProvider = connected.find((p) => p.id === provider);
+      if (connectedProvider) {
+        try {
+          const synced = await syncProviderCatalog({
+            provider: connectedProvider,
+            discovery: install.discovery,
+            config: install.discovery.config,
+            timeoutMs: 2000,
+            fetchImpl: fetch,
+          });
+          if (Array.isArray(synced?.models)) combined.push(...synced.models);
+        } catch { /* ignore refresh failure */ }
+      }
+      return combined;
+    },
+  });
+  const launchInfo = upstream
+    ? await contextResolver.resolve({ provider: upstream.providerId, modelId: upstream.model, allowRefresh: true })
+    : { contextTokens: null, outputTokens: null, source: 'unknown', upstreamContextTokens: null, overrideConflict: false };
+  const launchProviderModels = upstream
+    ? sync.models.filter((m) => m && m.provider === upstream.providerId && m.tools !== false)
+    : [];
+  const ownContextTokens = launchInfo.contextTokens ?? modelContextLimit(sync.models, upstream?.providerId, upstream?.model);
+  const ownWindowMode = isOwnWindowLaunchEnabled(process.env);
+  const effectiveContextTokens = resolveLaunchContextTokens({
+    contextTokens: ownContextTokens ?? null,
+    models: launchProviderModels,
+    provider: upstream?.providerId,
+    lockModel: explicitModel || ownWindowMode,
+  });
+  const tabToken = generateTabToken();
+  const contextTab = {
+    tabToken,
+    launchModel: servedModelId(upstream.providerId, upstream.model),
+    launchWindowTokens: effectiveContextTokens ?? null,
+    launchLimitSource: launchInfo?.source || 'unknown',
+    overrideConflict: Boolean(launchInfo?.overrideConflict),
+  };
   const haikuProvider = upstream.haikuProvider || upstream.providerId;
   const stepProxy = ui.beginStep('Starting translation proxy');
   try {
@@ -1047,6 +1116,8 @@ async function main() {
       resumeMode,
       lockModel: explicitModel,
       recordStats: true,
+      resolveModelContextInfo: (request) => contextResolver.resolve(request),
+      contextTab,
     });
   } catch (err) {
     stepProxy.fail(err.message);
@@ -1112,26 +1183,23 @@ async function main() {
   note(`providers: ${[...registry.keys()].join(', ')}`);
   note(`default route: ${servedDefault}`);
   note(`haiku/background route: ${servedHaiku}`);
-  const launchProviderModels = upstream
-    ? sync.models.filter((m) => m && m.provider === upstream.providerId && m.tools !== false)
-    : [];
-  const effectiveContextTokens = resolveLaunchContextTokens({
-    contextTokens: upstream?.contextTokens ?? null,
-    models: launchProviderModels,
-    provider: upstream?.providerId,
-    lockModel: explicitModel,
-  });
   const contextNote = missingContextWindowNote(servedDefault, effectiveContextTokens);
   if (contextNote) note(`[openbridge] ${contextNote}`);
   const compatibilityNote = contextWindowCompatibilityWarning({
     model: servedDefault,
-    contextTokens: effectiveContextTokens,  });
+    contextTokens: effectiveContextTokens,
+  });
   if (compatibilityNote) note(`[openbridge] ${compatibilityNote}`);
-  if (verbose) {
-    note(
-      `[openbridge] context selection: request=${servedDefault} window=${effectiveContextTokens ?? 'unset'} mode=${explicitModel ? 'pinned' : 'unpinned'} verify=/context`,
-    );
+  if (launchInfo?.overrideConflict) {
+    note(overrideConflictWarning({
+      model: servedDefault,
+      configContext: launchInfo.contextTokens,
+      upstreamContext: launchInfo.upstreamContextTokens,
+    }) || `[openbridge] context override conflict for ${servedDefault}: local limit differs materially from upstream metadata`);
   }
+  note(
+    `[openbridge] context selection: request=${servedDefault} window=${effectiveContextTokens ?? 'unset'} source=${launchInfo?.source || 'unknown'} mode=${explicitModel ? 'pinned' : ownWindowMode ? 'own-unpinned' : 'unpinned'} verify=/context`,
+  );
   if (!explicitModel) {
     const switchNote = contextSwitchWarning({
       model: servedDefault,
@@ -1140,6 +1208,14 @@ async function main() {
     });
     if (switchNote) note(`[openbridge] ${switchNote}`);
   }
+  const windowTip = contextWindowTip({
+    model: servedDefault,
+    contextTokens: effectiveContextTokens,
+    ownContextTokens,
+    explicitModel,
+    ownWindowMode,
+  });
+  if (windowTip) note(`[openbridge] tip: ${windowTip}`);
   const breakdown = [...providerCounts.entries()]
     .sort((a, b) => a[0].localeCompare(b[0]))
     .map(([provider, count]) => `${provider}:${count}`)
@@ -1176,6 +1252,21 @@ async function main() {
       /* best effort */
     }
   };
+  const statusLineState = detectClaudeStatusLine({ env: process.env, cwd: process.cwd() });
+  const statusLineDisabled = process.env.OPENBRIDGE_DISABLE_STATUSLINE === '1';
+  const statusLineOverride = process.env.OPENBRIDGE_STATUSLINE_OVERRIDE === '1';
+  const hasExistingStatusLine = statusLineState.present;
+  const useStatusLine = !statusLineDisabled && (!hasExistingStatusLine || statusLineOverride);
+  let launchExtraSettings = null;
+  if (useStatusLine) {
+    const statusLine = buildStatusLineSettings({
+      url: `http://127.0.0.1:${proxy.port}/s/${tabToken}`,
+      tabId: tabIdForToken(tabToken),
+    });
+    if (statusLine) launchExtraSettings = { statusLine };
+  } else if (hasExistingStatusLine && !statusLineOverride) {
+    note(`[openbridge] keeping existing Claude statusLine from ${statusLineState.source} settings; set OPENBRIDGE_STATUSLINE_OVERRIDE=1 to use the live context status line`);
+  }
   try {
     // Snapshot ~/.claude/settings.json and keep any gateway model leak out of
     // it, both before launch and on exit; capture a `/model` choice into the
@@ -1186,7 +1277,8 @@ async function main() {
     });
     launchSettings = createLaunchSettings({
       model: initialSettingsModel,
-      allowEmpty: !initialSettingsModel && (resumeMode || supportsDefaultModel),
+      allowEmpty: !initialSettingsModel && (resumeMode || supportsDefaultModel || Boolean(launchExtraSettings)),
+      extraSettings: launchExtraSettings,
       env: process.env,
     });
     if (launchSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
@@ -1212,6 +1304,7 @@ async function main() {
     haikuModel: hasRestoredRoute && !routes.small?.explicit ? restoredSession.model : servedHaiku,
     contextTokens: effectiveContextTokens,
     interactive,
+    tabToken,
   });
 
   detachSignals();

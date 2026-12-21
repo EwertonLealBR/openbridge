@@ -9,6 +9,7 @@ import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readd
 import { homedir as osHomedir } from 'node:os';
 import { constants as osConstants } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** Locate the claude executable. Returns null when not installed. */
 export function findClaudeExecutable({ env = process.env, platform = process.platform } = {}) {
@@ -179,12 +180,13 @@ export function sweepStaleLaunchSettings({ env = process.env, homedir = osHomedi
 export function createLaunchSettings({
   model,
   allowEmpty = false,
+  extraSettings = null,
   env = process.env,
   homedir = osHomedir(),
   pid = process.pid,
   now = Date.now(),
 } = {}) {
-  if (!model && !allowEmpty) return null;
+  if (!model && !allowEmpty && !(extraSettings && Object.keys(extraSettings).length)) return null;
   const base = String(env?.XDG_CACHE_HOME || '').trim() || join(homedir, '.cache');
   const dir = join(base, 'openbridge');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -202,7 +204,10 @@ export function createLaunchSettings({
     /* best effort on platforms without POSIX modes */
   }
   const file = join(launchDir, 'settings.json');
-  const payload = model ? { model } : {};
+  const payload = {
+    ...(extraSettings && typeof extraSettings === 'object' ? extraSettings : {}),
+    ...(model ? { model } : {}),
+  };
   writeFileSync(file, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
   try {
     chmodSync(file, 0o600);
@@ -236,6 +241,55 @@ export function claudeUserSettingsPath({ env = process.env, homedir = osHomedir(
   const custom = String(env?.CLAUDE_CONFIG_DIR || '').trim();
   const dir = custom || join(homedir || osHomedir(), '.claude');
   return join(dir, 'settings.json');
+}
+
+/** Read the user's Claude settings without modifying them (for statusLine safety). */
+export function readClaudeUserSettings({ env = process.env, homedir = osHomedir() } = {}) {
+  try {
+    const file = claudeUserSettingsPath({ env, homedir });
+    if (!existsSync(file)) return {};
+    return safeParseObject(readFileSync(file, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+/** Read project Claude settings (settings.json then settings.local.json). */
+export function readClaudeProjectSettings({ cwd = process.cwd() } = {}) {
+  const merged = {};
+  for (const name of ['settings.json', 'settings.local.json']) {
+    try {
+      const file = join(cwd, '.claude', name);
+      if (!existsSync(file)) continue;
+      const parsed = safeParseObject(readFileSync(file, 'utf8'));
+      if (parsed) Object.assign(merged, parsed);
+    } catch {
+      /* unreadable project settings do not block launch */
+    }
+  }
+  return merged;
+}
+
+/** Report which scope owns an existing custom Claude statusLine, if any. */
+export function detectClaudeStatusLine({ env = process.env, homedir = osHomedir(), cwd = process.cwd() } = {}) {
+  const project = readClaudeProjectSettings({ cwd });
+  if (project && project.statusLine) return { present: true, source: 'project', statusLine: project.statusLine };
+  const user = readClaudeUserSettings({ env, homedir });
+  if (user && user.statusLine) return { present: true, source: 'user', statusLine: user.statusLine };
+  return { present: false, source: null, statusLine: null };
+}
+
+/** Build Claude Code's per-launch statusLine settings block. */
+export function buildStatusLineSettings({ url, tabId = '', timeoutMs = 300 } = {}) {
+  if (!url) return null;
+  const script = fileURLToPath(new URL('../bin/statusline.js', import.meta.url));
+  const quote = (value) => {
+    const clean = String(value ?? '').replace(/[\r\n\u0000]/g, ' ');
+    if (process.platform === 'win32') return `"${clean.replace(/"/g, '""')}"`;
+    return `'${clean.replace(/'/g, `'\\''`)}'`;
+  };
+  const command = `${quote(process.execPath)} ${quote(script)} --url ${quote(url)} --tab ${quote(tabId)} --timeout ${quote(timeoutMs)}`;
+  return { type: 'command', command };
 }
 
 function isGatewayModelValue(value) {
@@ -474,6 +528,16 @@ export function contextSwitchWarning({ model = '', contextTokens = null, models 
   return `mid-session /model switches keep the launch context window (${label}: ${current}); available models span ${contexts[0]}-${contexts[contexts.length - 1]} tokens, so a switch can hit a lower/stale window. Verify with /context; /clear and /model do not change the running process's context configuration. Restart openbridge or pass -m <model> if the window is wrong.`;
 }
 
+/** Startup tip when the safe unpinned floor is narrower than the model's own window. */
+export function contextWindowTip({ model = '', contextTokens = null, ownContextTokens = null, explicitModel = false, ownWindowMode = false } = {}) {
+  if (explicitModel || ownWindowMode) return null;
+  const effective = Number(contextTokens);
+  const own = Number(ownContextTokens);
+  if (!Number.isFinite(effective) || !Number.isFinite(own) || effective <= 0 || own <= 0 || effective >= own) return null;
+  const label = String(model || 'the launch model').trim() || 'the launch model';
+  return `the default launch window (${Math.floor(effective)}) is narrower than ${label}'s own context window (${Math.floor(own)}). For a single-model session with the full window, run: openbridge -m ${label} claude   or set OPENBRIDGE_CONTEXT_OWN_WINDOW=1. Mid-session /model switches keep the launch window.`;
+}
+
 /** Actionable warning when the chosen launch window cannot leave usable space past Claude Code's reservation. */
 export function contextWindowCompatibilityWarning({
   model = '',
@@ -498,9 +562,10 @@ export function buildClaudeEnv({
   contextTokens = null,
   lockModel = false,
   interactive = false,
+  tabToken = null,
 } = {}) {
   const e = { ...env };
-  e.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
+  e.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}${tabToken ? `/s/${tabToken}` : ''}`;
   e.ANTHROPIC_AUTH_TOKEN = token;
   if (lockModel && model) e.ANTHROPIC_MODEL = model;
   else delete e.ANTHROPIC_MODEL; // never inherit/pin a stale model for /model to fight

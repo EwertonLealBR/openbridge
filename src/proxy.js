@@ -27,6 +27,9 @@ import {
   userAgent,
 } from './opencode.js';
 import { createServeToolBridge } from './serve-tool-bridge.js';
+import { isContextGuardEnabled, parseScopedPath, resolveContextReserve } from './context.js';
+import { resolveModelContextInfoFromModels } from './context-resolver.js';
+import { createContextTracker } from './context-tracker.js';
 
 // ---------------------------------------------------------------------------
 // Model tier mapping
@@ -1841,6 +1844,44 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   res.writeHead(up.status, resHeaders);
   const reader = up.body.getReader();
   let cancelled = false;
+  const isSseResponse = String(upType || '').toLowerCase().includes('text/event-stream');
+  const sseDecoder = new TextDecoder();
+  const jsonDecoder = new TextDecoder();
+  let sseRemainder = '';
+  let jsonText = '';
+  let capturedUsage = null;
+  const mergeCapturedUsage = (update) => {
+    if (!update || typeof update !== 'object') return;
+    const next = { ...(capturedUsage || {}) };
+    for (const [key, value] of Object.entries(update)) {
+      if (value !== null && value !== undefined) next[key] = value;
+    }
+    capturedUsage = next;
+  };
+  const captureSseUsage = (text) => {
+    sseRemainder += text;
+    const blocks = sseRemainder.split(/\r?\n\r?\n/);
+    sseRemainder = blocks.pop() || '';
+    for (const block of blocks) {
+      const data = block.split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n')
+        .trim();
+      if (!data || data === '[DONE]') continue;
+      try {
+        const event = JSON.parse(data);
+        if (event?.type === 'message_start' && event.message?.usage && typeof event.message.usage === 'object') {
+          mergeCapturedUsage(event.message.usage);
+        }
+        if (event?.usage && typeof event.usage === 'object') {
+          mergeCapturedUsage(event.usage);
+        }
+      } catch {
+        /* ignore non-JSON SSE data */
+      }
+    }
+  };
   const cancelReader = () => {
     if (cancelled) return;
     cancelled = true;
@@ -1858,11 +1899,22 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     while (!downstreamSignal?.aborted) {
       const { done: rDone, value } = await reader.read();
       if (rDone) break;
+      if (isSseResponse) captureSseUsage(sseDecoder.decode(value, { stream: true }));
+      else if (jsonText.length < 2_000_000) jsonText += jsonDecoder.decode(value, { stream: true });
       if (!res.destroyed) {
         const ok = res.write(value);
         if (ok === false && typeof res.once === 'function') {
           await waitForDrain(res, timeout.signal);
         }
+      }
+    }
+    if (isSseResponse) {
+      const tail = sseDecoder.decode();
+      if (tail) captureSseUsage(tail);
+      if (sseRemainder.trim()) {
+        const trailing = sseRemainder;
+        sseRemainder = '';
+        captureSseUsage(`${trailing}\n\n`);
       }
     }
   } catch (err) {
@@ -1874,7 +1926,18 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     if (!res.writableEnded && !res.destroyed) res.end();
   }
   if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
-  return { ok: true };
+  if (!capturedUsage && jsonText) {
+    try {
+      const parsed = JSON.parse(jsonText + jsonDecoder.decode());
+      if (parsed?.usage && typeof parsed.usage === 'object') capturedUsage = parsed.usage;
+    } catch {
+      /* non-JSON body */
+    }
+  }
+  if (!capturedUsage) return { ok: true };
+  const hasInput = ['input_tokens', 'prompt_tokens'].some((key) => Number.isFinite(Number(capturedUsage[key])));
+  const hasOutput = ['output_tokens', 'completion_tokens'].some((key) => Number.isFinite(Number(capturedUsage[key])));
+  return { ok: true, usage: capturedUsage, estimatedInput: !hasInput, estimatedOutput: !hasOutput };
 }
 
 // ---------------------------------------------------------------------------
@@ -2161,9 +2224,90 @@ function readBody(req, limit = DEFAULT_MAX_BODY_BYTES) {
   });
 }
 
+async function resolveContextForModel(opts, provider, modelId, { allowRefresh = true } = {}) {
+  const pid = String(provider || opts?.defaultRoute?.provider || 'unknown');
+  const mid = String(modelId || '').trim().replace(/^claude-code\//, '').replace(/\[[^\]]*\]$/, '');
+  let info = null;
+  try {
+    if (typeof opts?.resolveModelContextInfo === 'function') {
+      info = await opts.resolveModelContextInfo({ provider: pid, modelId: mid, allowRefresh });
+    } else {
+      info = resolveModelContextInfoFromModels(opts?.contextModels || [], pid, mid);
+    }
+  } catch {
+    info = null;
+  }
+  const fallback = resolveModelContextInfoFromModels(opts?.contextModels || [], pid, mid);
+  const merged = info || fallback;
+  return {
+    provider: pid,
+    modelId: mid,
+    fullModelId: servedModelId(pid, mid),
+    contextLimit: Number.isFinite(Number(merged?.contextTokens)) && Number(merged.contextTokens) > 0
+      ? Math.floor(Number(merged.contextTokens)) : null,
+    limitSource: merged?.source || 'unknown',
+    upstreamContextTokens: Number.isFinite(Number(merged?.upstreamContextTokens)) && Number(merged.upstreamContextTokens) > 0
+      ? Math.floor(Number(merged.upstreamContextTokens)) : null,
+    overrideConflict: Boolean(merged?.overrideConflict),
+  };
+}
+
+function modelRefForStatusQuery(opts, rawModel) {
+  const cleaned = String(rawModel || '').trim().replace(/^claude-code\//, '').replace(/\[[^\]]*\]$/, '');
+  if (!cleaned) return { provider: opts?.defaultRoute?.provider || 'unknown', modelId: opts?.defaultRoute?.modelId || 'unknown' };
+  const providerIds = opts?.providers ? [...opts.providers.keys()].sort((a, b) => b.length - a.length) : [];
+  for (const pid of providerIds) {
+    if (cleaned.startsWith(`${pid}/`)) return { provider: pid, modelId: cleaned.slice(pid.length + 1) };
+  }
+  const slash = cleaned.indexOf('/');
+  if (slash > 0) {
+    const maybeProvider = cleaned.slice(0, slash);
+    if (opts?.providers?.has?.(maybeProvider)) return { provider: maybeProvider, modelId: cleaned.slice(slash + 1) };
+  }
+  return { provider: opts?.defaultRoute?.provider || 'unknown', modelId: cleaned };
+}
+
 async function handleRequest(req, res, opts, log) {
   const { fetchImpl, catalog } = opts;
   const url = new URL(req.url, 'http://127.0.0.1');
+  const scopedPath = parseScopedPath(url.pathname);
+  if (scopedPath?.invalid) {
+    sendAnthropicError(res, 400, 'invalid_request_error', 'OpenBridge: invalid scoped session path');
+    return;
+  }
+  if (scopedPath) {
+    req.openbridgeTabToken = scopedPath.tabToken;
+    url.pathname = scopedPath.path;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/openbridge/context') {
+    const tracker = opts.contextTracker;
+    if (!tracker) {
+      sendAnthropicError(res, 404, 'not_found_error', 'OpenBridge: context endpoint unavailable');
+      return;
+    }
+    if (!scopedPath) {
+      res.writeHead(200, JSON_HDR);
+      res.end(JSON.stringify(tracker.summary()));
+      return;
+    }
+    const token = scopedPath.tabToken;
+    const launch = opts.contextTab && opts.contextTab.tabToken === token ? opts.contextTab : {};
+    const modelQuery = url.searchParams.get('model');
+    let modelInfo = null;
+    if (modelQuery) {
+      const target = modelRefForStatusQuery(opts, modelQuery);
+      modelInfo = await resolveContextForModel(opts, target.provider, target.modelId, { allowRefresh: true });
+    }
+    const snapshot = tracker.project(token, modelInfo, launch);
+    if (!snapshot) {
+      sendAnthropicError(res, 404, 'not_found_error', 'OpenBridge: unknown session context');
+      return;
+    }
+    res.writeHead(200, JSON_HDR);
+    res.end(JSON.stringify(snapshot));
+    return;
+  }
 
   if (req.method === 'GET' && url.pathname === '/healthz') {
     res.writeHead(200, JSON_HDR);
@@ -3905,6 +4049,23 @@ async function handleMessages(req, res, opts, log) {
     return;
   }
 
+  const contextTabToken = req.openbridgeTabToken || (sessionId ? `session:${sessionId}` : null);
+  const contextLaunch = contextTabToken && opts.contextTab && opts.contextTab.tabToken === contextTabToken ? opts.contextTab : {};
+  const contextModel = await resolveContextForModel(opts, route.provider, route.modelId, { allowRefresh: true });
+  const contextEnv = opts.contextEnv || process.env;
+  if (opts.contextGuard !== false && isContextGuardEnabled(contextEnv) && contextModel.contextLimit !== null) {
+    const estimated = estimateTokens(body);
+    const reserve = Number.isFinite(Number(opts.contextReserveTokens))
+      ? Math.max(0, Math.floor(Number(opts.contextReserveTokens)))
+      : resolveContextReserve(contextModel.contextLimit, contextEnv);
+    const budget = Math.max(0, contextModel.contextLimit - reserve);
+    if (estimated > budget) {
+      log(`[openbridge] context overflow: tab=${contextLaunch.tabId || contextTabToken || 'root'} model=${contextModel.provider}/${contextModel.modelId} estimated=${estimated} budget=${budget} limit=${contextModel.contextLimit} reserve=${reserve} source=${contextModel.limitSource} launch=${contextLaunch.launchWindowTokens ?? 'unknown'}`);
+      sendAnthropicError(res, 400, 'invalid_request_error', `prompt is too long: ${estimated} tokens > ${budget} maximum`, { 'x-should-retry': 'false' });
+      return;
+    }
+  }
+
   // Per-session /model persistence: remember the model selected inside this
   // Claude Code session without touching the default for future fresh
   // sessions. Background calls (no tools) never overwrite a session pick.
@@ -4035,6 +4196,22 @@ async function handleMessages(req, res, opts, log) {
       opts.recordStat?.({ provider: current.provider, modelId: current.modelId, ok: Boolean(outcome?.ok), status: outcome?.ok ? 200 : (outcome?.status || 502), latencyMs: Date.now() - attemptStart, free: routeIsFreeOpencode(current.provider, current.modelId, provider), inputTokens: outcome?.usage?.input_tokens || 0, outputTokens: outcome?.usage?.output_tokens || 0, cacheReadTokens: outcome?.usage?.cache_read_input_tokens || 0, cacheWriteTokens: outcome?.usage?.cache_creation_input_tokens || 0, estimatedInput: Boolean(outcome?.estimatedInput), estimatedOutput: Boolean(outcome?.estimatedOutput), authFailure: Boolean(outcome?.authFailure), failover: attempt > 0, failoverReason: attempt > 0 ? failoverReason : null });
     } catch { /* stats must never break request handling */ }
     if (outcome && outcome.ok) {
+      try {
+        const modelInfo = await resolveContextForModel(opts, current.provider, current.modelId);
+        opts.contextTracker?.updateAfterResponse(contextTabToken, {
+          model: modelInfo,
+          usage: outcome.usage,
+          fallbackInputTokens: estimateTokens(body),
+          estimatedInput: Boolean(outcome.estimatedInput),
+          estimatedOutput: Boolean(outcome.estimatedOutput),
+          messageCount: Array.isArray(body.messages) ? body.messages.length : null,
+          isConversationTurn,
+          sessionId,
+          launch: contextLaunch,
+        });
+      } catch {
+        /* context tracking must never fail a request */
+      }
       // Heal a stale per-session pin (e.g. an old opencode-go haiku entry)
       // only after the failover route actually served the answer.
       await persistSuccessfulRoute();
@@ -4255,6 +4432,11 @@ export function startProxy(opts) {
   }
   const favorites = opts?.favorites ?? readFavorites({ env: opts?.stateEnv || process.env });
   const catalog = buildModelCatalog(catalogModels, { defaultRoute, favorites, warn: writeWarn });
+  const contextTracker = opts?.contextTracker || createContextTracker({
+    ...(Number.isFinite(Number(opts?.contextTtlMs)) ? { ttlMs: Math.max(1000, Math.floor(Number(opts.contextTtlMs))) } : {}),
+    ...(Number.isFinite(Number(opts?.contextMaxTabs)) ? { maxTabs: Math.max(1, Math.floor(Number(opts.contextMaxTabs))) } : {}),
+  });
+  if (opts?.contextTab?.tabToken) contextTracker.getOrCreate(opts.contextTab.tabToken, opts.contextTab);
   const customAliases = new Map();
   for (const [k, v] of Object.entries(resolveModelAliases({ aliases: opts?.aliases, config: opts?.config, env: opts?.env || {}, models: catalog.entries, providerIds: [...providers.keys()], aliasMap: catalog.aliasMap }))) {
     customAliases.set(k, v);
@@ -4455,6 +4637,13 @@ export function startProxy(opts) {
     lockModel: Boolean(opts?.lockModel),
     invalidProviders,
     recordStat,
+    contextTracker,
+    contextModels: catalogModels,
+    resolveModelContextInfo: opts?.resolveModelContextInfo,
+    contextTab: opts?.contextTab,
+    contextGuard: opts?.contextGuard,
+    contextReserveTokens: opts?.contextReserveTokens,
+    contextEnv: opts?.contextEnv,
   };
 
   const server = http.createServer((req, res) => {
@@ -4485,6 +4674,7 @@ export function startProxy(opts) {
         server,
         port,
         providers,
+        contextTracker,
         /**
          * Silence proxy-owned stderr output. bin/cli.js calls setQuiet(true)
          * once an interactive claude TUI owns the terminal.
@@ -4497,6 +4687,7 @@ export function startProxy(opts) {
             closePromise = (async () => {
               await flushStats();
               await closeServe();
+              contextTracker.dispose();
               await shutdown(server, sockets);
             })();
           }

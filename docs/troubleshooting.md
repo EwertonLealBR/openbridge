@@ -193,9 +193,10 @@ openbridge claude -r <session-id>
 ```
 
 Claude Code's in-session `/resume` uses a background daemon that does not inherit
-OpenBridge's gateway environment, so it cannot restore the model. A fresh session
-always starts on the configured default by design; only resuming a bridged
-session restores its `/model` pick.
+OpenBridge's gateway environment, so it cannot restore the model. A fresh
+session starts on your saved `/model` preference when available, then the
+configured default; resuming a bridged session restores that session's own
+`/model` pick.
 
 If a pick is not restored:
 
@@ -214,14 +215,20 @@ keyless public lane.
   seconds), `x-should-retry: false`, and a human-readable reset time. Try another
   live free model or a connected provider via `/model`. OpenBridge no longer
   sends deny-all session permissions (which caused a false 429 on free models).
-- **Tool calls** — Claude Code's tool definitions and full conversation history
-  are serialized into the serve prompt, and tagged `<openbridge_tool_call>`
-  replies become native `tool_use` blocks. The newest user turn and instruction
-  reminders are preserved; when the budget is tight, tool schemas and older
-  turns are compressed first. If a model tries to call an OpenCode built-in
-  tool instead, the permission is auto-rejected and reported as
-  `SERVE_PERMISSION_REJECTED`; raise `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` if a
-  long transcript is being truncated.
+- **Tool calls** — `opencode serve` models use the structured MCP tool bridge
+  (`mcp.servers.openbridge`, merged into `OPENCODE_CONFIG_CONTENT`) when the
+  installed OpenCode supports V2 MCP servers and custom agents; Claude Code's
+  tools are published through the bridge and calls come back as native
+  `tool_use` blocks. Free `opencode` models and older/injected serve setups use
+  the prompt fallback: Claude Code's tool definitions and full conversation
+  history are serialized into the serve prompt, and tagged
+  `<openbridge_tool_call>` replies become native `tool_use` blocks. The newest
+  user turn and instruction reminders are preserved; when the budget is tight,
+  tool schemas and older turns are compressed first. If a model tries to call
+  an OpenCode built-in tool instead, the permission is auto-rejected and
+  reported as `SERVE_PERMISSION_REJECTED`; raise
+  `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` if a long transcript is being truncated.
+  See [architecture.md](architecture.md#upstream-selection).
 - **Stalled `opencode serve` run** — a run that makes no progress before first
   output (default 5 minutes) or stops progressing mid-stream (default 3
   minutes) fails with `SERVE_STALLED` instead of hanging; the outer
@@ -276,8 +283,10 @@ Recovery:
    unpinned Iceman launches show 200k with ~156k free space.
 3. Unpinned launches use the narrowest usable chat-model window in the launch
    provider's catalog, skipping windows at or below Claude Code's ~33k reserve.
-   Use `openbridge claude -m <provider>/<model>` to lock that model's exact
-   window; verify with `/context` afterwards.
+   Use `openbridge -m <provider>/<model> claude` (OpenBridge flags before
+   `claude`) to lock that model's exact window; verify with `/context`
+   afterwards. `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` opts an unpinned launch into the
+   model's own live window when you accept the switch tradeoff.
 4. Avoid launching models whose actual window is at or below ~33k with Claude
    Code. OpenBridge prints a compatibility warning when the selected window
    cannot leave usable input space; if the launch model itself is small, its
@@ -286,6 +295,32 @@ Recovery:
    `[openbridge] context selection: request=... window=... mode=... verify=/context`.
    If an old session still shows 32.8k, it was started before the upgrade or
    inherited an old launch window; start a fresh process.
+
+### Live `statusLine` vs built-in `/context`
+
+- Claude Code reads `CLAUDE_CODE_MAX_CONTEXT_TOKENS` at process launch, so a
+  mid-session `/model` switch changes the request model but leaves the built-in
+  `/context` denominator on the launch value. The live `statusLine` shows the
+  selected model's true catalog window and marks the difference with
+  `[≠launch:... → /context stale]`; see issue #180.
+- After `/clear`, built-in `/context` still shows Claude Code's local system
+  prompt, tools, skills, and slash-command baseline (roughly `11.5k–11.6k`).
+  That is local accounting, not leaked history; see issue #181. Before the first
+  completed turn the `statusLine` uses Claude Code's stdin `current_usage` /
+  `total_input_tokens` and marks it `[pre-turn]` instead of showing a zero
+  tracker baseline.
+- To refresh the built-in `/context` denominator, start a fresh process with
+  the model you want: `openbridge -m <provider>/<model> claude --resume
+  <session-id>`.
+- An existing custom `statusLine` from user settings or project
+  `.claude/settings.json` / `.claude/settings.local.json` is preserved; use
+  `OPENBRIDGE_STATUSLINE_OVERRIDE=1` to opt in to OpenBridge's status line or
+  `OPENBRIDGE_DISABLE_STATUSLINE=1` to skip installing it.
+- The pre-flight context guard blocks known-limit requests above
+  `limit - OPENBRIDGE_CONTEXT_RESERVE_TOKENS` and reports that effective budget
+  in the 400 error. Set `OPENBRIDGE_CONTEXT_GUARD=0` to disable the guard;
+  unknown limits pass through by default. Own-window default evaluation is
+  tracked in issue #182.
 
 ## Slow startup
 

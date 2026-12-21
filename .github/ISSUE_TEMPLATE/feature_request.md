@@ -25,6 +25,7 @@ Other approaches you tried or thought about.
 - [ ] Provider or model routing
 - [ ] Proxy translation / streaming
 - [ ] Session memory / resume
+- [ ] Context window / statusLine
 - [ ] UI / preflight
 - [ ] Docs / website
 - [ ] Other

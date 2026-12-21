@@ -33,7 +33,7 @@ behind. It reads the setup you already have.
 <br>
 
 <div align="center">
-  <img src="assets\demo.gif" alt="OpenBridge white-theme launch demo: installing openbridge globally, discovering connected OpenCode providers with openbridge --list, launching Claude Code, switching models live with /model, and streaming a routed reply through the local zero-config gateway" width="860">
+  <img src="assets/demo.gif" alt="OpenBridge white-theme launch demo: installing openbridge globally, discovering connected OpenCode providers with openbridge --list, launching Claude Code, switching models live with /model, and streaming a routed reply through the local zero-config gateway" width="860">
 </div>
 
 <p align="center">
@@ -413,6 +413,11 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` | No-progress inactivity cap before the first `opencode serve` output in ms (default 300000 = 5 minutes; clamped 100–3600000 and bounded by the outer timeout) |
 | `OPENBRIDGE_SERVE_STALL_TIMEOUT_MS` | Post-progress inactivity cap for an `opencode serve` run in ms (default 180000 = 3 minutes; clamped and bounded by the outer timeout); a stalled run returns `SERVE_STALLED` instead of hanging |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
+| `OPENBRIDGE_CONTEXT_RESERVE_TOKENS` | Pre-flight context overflow guard reserve in tokens (default relative to the model window: 5% clamped to 512–33000; use `0` to disable the reserve) |
+| `OPENBRIDGE_CONTEXT_GUARD=0` | Disable the pre-flight context overflow guard entirely (default enabled; known limits are blocked at the effective budget `limit - reserve`, which is reported in the error) |
+| `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` | Use the launch model's own live context window for unpinned launches instead of the provider usable-floor heuristic; per-model switching warnings still apply. When the safe default is narrower than the model's own window, startup prints a tip with `openbridge -m <provider>/<model> claude` and this opt-in |
+| `OPENBRIDGE_DISABLE_STATUSLINE=1` | Do not install OpenBridge's live context `statusLine` in the per-launch isolated Claude settings |
+| `OPENBRIDGE_STATUSLINE_OVERRIDE=1` | Opt in to replacing an existing custom `statusLine` from user settings or project `.claude/settings.json` / `.claude/settings.local.json` with OpenBridge's live context statusLine (default: preserve the existing statusLine and print a notice naming its scope) |
 | `OPENBRIDGE_TRANSLATION=always-openai` | Force OpenAI translation for Claude-family ids |
 | `OPENBRIDGE_USER_AGENT` | Override the `User-Agent` header sent to upstream endpoints (default `openbridge/<version>`) |
 | `OPENBRIDGE_UPSTREAM_URL` | Override the upstream base URL fallback for providers without a higher-precedence override (does not apply to `opencode-go`, where `OPENCODE_GO_BASE_URL` wins) |
@@ -475,6 +480,53 @@ More detail, including the session state machine and truncation recovery:
   never rewrite the launch window. Pass `--verbose` to log
   `[openbridge] context selection: request=... window=... mode=...` at startup.
   See [context window stuck at 32.8k](docs/troubleshooting.md#context-window-stuck-at-328k).
+  Two Claude Code context behaviors are tracked as implementation issues:
+  [#180](https://github.com/d-kavinraja/openbridge/issues/180) (built-in
+  `/context` stays on the launch window after mid-session `/model` switches) and
+  [#181](https://github.com/d-kavinraja/openbridge/issues/181) (`/clear` keeps a
+  local system-prompt/tools/skills baseline in `/context`); the unpinned
+  own-window default evaluation is tracked in
+  [#182](https://github.com/d-kavinraja/openbridge/issues/182). When the safe
+  launch floor is narrower than the model's own window, startup prints a tip
+  with `openbridge -m <provider>/<model> claude` and the
+  `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` opt-in.
+- **Live context tracking and `statusLine`** — each launch receives a scoped
+  `/s/<tabToken>/` base URL and, unless `OPENBRIDGE_DISABLE_STATUSLINE=1` or an
+  existing custom `statusLine` in user settings or project
+  `.claude/settings.json` / `.claude/settings.local.json` is preserved, an
+  isolated `--settings` statusLine helper. The helper queries
+  `GET /s/<tabToken>/openbridge/context?model=<id>` (a pure read: projection
+  never creates a tab, mutates `activeModel`/usage, or refreshes TTLs) and shows
+  the selected model's live catalog window, context occupancy, and percentage.
+  Before the first completed conversation turn it displays Claude Code's
+  `context_window.current_usage` / `total_input_tokens` from stdin with a
+  `[pre-turn]` marker instead of treating a zero tracker baseline as truth.
+  `/model` updates the live status line and API without waiting for a turn;
+  switching to a differently sized model marks the built-in `/context` popup
+  stale (`[≠launch:... → /context stale]`) because Claude Code freezes its
+  in-process denominator. Background/auxiliary requests never overwrite
+  `activeModel` or `turnCount`, and conversation resets only trigger for a
+  same-session drop to a single fresh message after a multi-message
+  conversation. Per-tab usage is in memory only (not `state.json`), keyed
+  strictly by the scoped tab token (root requests with no session/tab token are
+  not tracked as ephemeral tabs), and resets for that tab after `/clear`.
+  Native SSE/JSON relay capture merges only non-null usage fields and flushes
+  decoder/trailing events. Scoped
+  `POST /s/<tabToken>/v1/messages/count_tokens` returns `{input_tokens}`; a
+  pre-flight guard blocks requests over the effective budget
+  `limit - OPENBRIDGE_CONTEXT_RESERVE_TOKENS` for known limits and reports that
+  budget (not the raw limit) in the 400 error; unknown limits pass through, and
+  `OPENBRIDGE_CONTEXT_GUARD=0` disables the guard.
+  Provider metadata resolution accepts generic context/output aliases, follows
+  paginated `/models` pages (up to 5), forwards provider headers, enriches
+  live-service entries with direct provider metadata when context is missing,
+  honors config-override precedence with accurate upstream conflict warnings,
+  and refreshes stale or unknown models with bounded single-flight refresh,
+  cooldown, and abort support.
+- **Refresh the built-in `/context` denominator** — run
+  `openbridge -m <provider>/<model> claude --resume <session-id>` (OpenBridge
+  flags before `claude`). The fresh process keeps conversation history but sets
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS` from the new model's live catalog window.
 - **Mid-conversation system notes** — Claude Code sends some reminders as
   `role: "system"` entries inside `messages[]`. On the OpenAI-compatible and
   `opencode serve` lanes OpenBridge folds those entries into the nearest user
@@ -523,6 +575,9 @@ OpenBridge is deliberately small:
   (`npm i -g @anthropic-ai/claude-code`) or set `CLAUDE_PATH`.
 - **Resume doesn't restore my model** — use `openbridge claude --resume` from
   your terminal, not Claude Code's in-session `/resume`.
+    To switch models and update Claude Code's built-in `/context` window in the
+    resumed process, put OpenBridge's `-m` before `claude`:
+    `openbridge -m <provider>/<model> claude --resume <session-id>`.
 - **"Prompt is too long" or `/context` shows 32.8k after `/clear` or `/model`**
   — Claude Code freezes its context window at launch. A 32768-token launch
   window displays as 32.8k, and Claude Code's ~33k auto-compaction reserve then
@@ -545,20 +600,24 @@ npm run pack:check        # exactly what the release tarball contains
 ```
 
 ```
-bin/cli.js          CLI surface, preflight, proxy startup, child launch
-src/opencode.js     discovery, catalog, credentials, session state
-src/proxy.js        HTTP server, Anthropic ⇄ OpenAI translation, SSE, routing
-src/runner.js       claude discovery, env/settings, signal forwarding
-src/spawn.js        safe cross-platform spawning
-src/ui.js           banner, preflight, color/TTY degradation
-test/proxy.test.js  dependency-free node:test suite
-docs/               architecture and troubleshooting
-website/            GitHub Pages site
+bin/cli.js               CLI surface, preflight, proxy startup, child launch
+bin/statusline.js        live per-tab context statusLine helper
+src/opencode.js          discovery, catalog, credentials, session state, serve bridge
+src/proxy.js             HTTP server, Anthropic ⇄ OpenAI translation, SSE, routing
+src/runner.js            claude discovery, env/settings, signal forwarding
+src/context.js           context metadata, usage normalization, reserve/guard helpers
+src/context-resolver.js  live catalog context lookup with refresh/cooldown
+src/context-tracker.js   in-memory per-tab context usage tracker
+src/serve-tool-bridge.js MCP tool bridge for opencode serve models
+src/spawn.js             safe cross-platform spawning
+test/*.test.js           dependency-free node:test suites
+docs/                    installation, architecture, troubleshooting
+website/                 GitHub Pages site (React + Vite + Tailwind)
 ```
 
-Only `bin/`, `src/`, `README.md` and `LICENSE` ship in the tarball attached
-to GitHub Releases. The release workflow creates the GitHub Release with that
-tarball; npm registry publishing is currently disabled. See
+Only `bin/`, `src/`, `README.md`, `LICENSE`, and `package.json` ship in the
+tarball attached to GitHub Releases. The release workflow creates the GitHub
+Release with that tarball; npm registry publishing is currently disabled. See
 [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 
 ## Contributors

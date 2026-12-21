@@ -22,6 +22,8 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
 import { SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent } from './serve-tool-bridge.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
+import { extractContextTokens, extractOutputTokens, hasOverrideConflict } from './context.js';
+export { createModelContextResolver, resolveModelContextInfoFromModels } from './context-resolver.js';
 
 export const VERSION = PACKAGE_VERSION;
 export { spawnSafe, spawnSyncSafe } from './spawn.js';
@@ -732,13 +734,17 @@ export function modelIdsFromCache(modelsCache, { provider } = {}) {
       // Pricing metadata is authoritative when present; name heuristics are only
       // a documented fallback for catalogs that expose no pricing metadata.
       const free = pricing.known ? pricing.free : isFreeOpencodeModel(id, m);
+      const context = extractContextTokens(m);
       out.push({
         id,
         name: m.name || id,
         provider,
         free,
         tools: m.tool_call ?? m.capabilities?.tools?.supported ?? true,
-        context: m.limit?.context ?? m.limit_context ?? null,
+        context,
+        contextSource: context === null ? 'unknown' : 'models-dev',
+        upstreamContextTokens: context ?? null,
+        outputTokens: extractOutputTokens(m),
         source: 'cache',
       });
     }
@@ -747,25 +753,40 @@ export function modelIdsFromCache(modelsCache, { provider } = {}) {
 }
 
 /** Fetch a live OpenAI-compatible /models catalog. Never throws; returns {ok, status?, models}. */
-export async function fetchZenModels({ baseUrl = ZEN_BASE_URL, token, timeoutMs = MODELS_FETCH_TIMEOUT_MS, fetchImpl = fetch, env = process.env, authScheme = 'bearer', providerId = 'opencode' } = {}) {
+export async function fetchZenModels({ baseUrl = ZEN_BASE_URL, token, timeoutMs = MODELS_FETCH_TIMEOUT_MS, fetchImpl = fetch, env = process.env, authScheme = 'bearer', providerId = 'opencode', headers = null } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   const authHeaders =
     authScheme === 'x-api-key'
       ? { 'x-api-key': token, 'anthropic-version': '2023-06-01' }
       : { authorization: `Bearer ${token}` };
+  const base = baseUrl.replace(/\/$/, '');
+  const all = [];
   try {
-    const res = await fetchImpl(`${baseUrl.replace(/\/$/, '')}/models`, {
-      headers: {
-        ...authHeaders,
-        accept: 'application/json',
-        'user-agent': userAgent(env),
-      },
-      signal: ctrl.signal,
-    });
-    if (!res.ok) return { ok: false, status: res.status };
-    const json = await res.json();
-    const data = Array.isArray(json?.data) ? json.data : [];
+    let cursor = null;
+    for (let page = 0; page < 5; page += 1) {
+      const url = `${base}/models${cursor ? `?after_id=${encodeURIComponent(cursor)}` : ''}`;
+      const res = await fetchImpl(url, {
+        headers: {
+          ...(headers && typeof headers === 'object' ? headers : {}),
+          ...authHeaders,
+          accept: 'application/json',
+          'user-agent': userAgent(env),
+        },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        if (page === 0) return { ok: false, status: res.status };
+        break;
+      }
+      const json = await res.json();
+      const data = Array.isArray(json?.data) ? json.data : [];
+      all.push(...data);
+      const next = typeof json?.last_id === 'string' && json.last_id ? json.last_id : null;
+      if (!json?.has_more || !next || next === cursor) break;
+      cursor = next;
+    }
+    const data = all;
     const models = data
       .filter((m) => m && typeof m.id === 'string')
       .filter((m) => isChatModel(m))
@@ -774,13 +795,17 @@ export async function fetchZenModels({ baseUrl = ZEN_BASE_URL, token, timeoutMs 
         // Pricing metadata is authoritative when present; name heuristics are only
         // a documented fallback for catalogs that expose no pricing metadata.
         const free = pricing.known ? pricing.free : isFreeOpencodeModel(m.id, m);
+        const context = extractContextTokens(m);
         return {
           id: m.id,
           name: m.name || m.id,
           provider: providerId,
           free,
           tools: m.capabilities?.tools?.supported ?? m.tool_call ?? true,
-          context: m.limit?.context ?? null,
+          context,
+          contextSource: context === null ? 'unknown' : 'provider-models',
+          upstreamContextTokens: context ?? null,
+          outputTokens: extractOutputTokens(m),
           recommendedApi: m.recommended_api ?? null,
           source: 'live',
         };
@@ -1673,7 +1698,10 @@ function normalizeServiceCatalog({ modelsJson, providersJson, credentialsJson })
       status: status || 'active',
       free: pid === 'opencode' ? isFreeOpencodeModel(modelId, raw) : false,
       tools: raw.capabilities && raw.capabilities.tools === false ? false : true,
-      context: raw.limit?.context ?? raw.limit_context ?? raw.context_window ?? raw.context ?? null,
+      context: extractContextTokens(raw),
+      contextSource: extractContextTokens(raw) === null ? 'unknown' : 'live-api',
+      upstreamContextTokens: extractContextTokens(raw),
+      outputTokens: extractOutputTokens(raw),
       variants: raw.variants && typeof raw.variants === 'object' ? raw.variants : null,
     };
     const bucket = modelGroups.get(pid) || [];
@@ -1991,18 +2019,52 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
     const cfgForLive = config || (discovery && discovery.config) || {};
     const cachedForLive = new Map(applyConfigFilters(modelIdsFromCache(discovery && discovery.modelsCache, { provider: provider.id }), cfgForLive).map((m) => [m.id, m]));
     const configForLive = new Map(modelsFromProviderConfig(cfgForLive, provider.id).map((m) => [m.id, m]));
+    let directById = new Map();
+    if (provider.baseUrl && liveServiceModels.some((m) => m && m.tools !== false && extractContextTokens(m) === null)) {
+      try {
+        const direct = await fetchZenModels({
+          baseUrl: provider.baseUrl,
+          token: provider.token,
+          authScheme: provider.authScheme,
+          providerId: provider.id,
+          timeoutMs,
+          fetchImpl,
+          headers: provider.headers || null,
+        });
+        if (direct.ok && Array.isArray(direct.models)) {
+          directById = new Map(direct.models.map((m) => [m.id, m]));
+        }
+      } catch {
+        /* direct provider metadata is best-effort enrichment */
+      }
+    }
     const models = liveServiceModels
       .filter((m) => m && m.tools !== false)
       .map((m) => {
-        const meta = configForLive.get(m.modelId) || cachedForLive.get(m.modelId) || {};
+        const cached = cachedForLive.get(m.modelId) || null;
+        const conf = configForLive.get(m.modelId) || null;
+        const direct = directById.get(m.modelId) || null;
+        const meta = conf || direct || cached || {};
+        const liveCtx = extractContextTokens(m);
+        const directCtx = direct ? extractContextTokens(direct) : null;
+        const cachedCtx = cached ? extractContextTokens(cached) : null;
+        const configCtx = conf ? extractContextTokens(conf) : null;
+        const upstreamCtx = liveCtx ?? directCtx ?? cachedCtx ?? null;
+        const context = configCtx ?? liveCtx ?? directCtx ?? cachedCtx ?? null;
+        const contextSource = configCtx !== null ? 'config-override' : liveCtx !== null ? 'live-api' : directCtx !== null ? 'provider-models' : cachedCtx !== null ? 'models-dev' : 'unknown';
         return {
           id: `${provider.id}/${m.modelId}`,
           modelId: m.modelId,
           provider: provider.id,
           name: m.name || meta.name || m.modelId,
-          free: Boolean(m.free),
+          free: Boolean(m.free || meta.free),
           tools: m.tools !== false,
-          context: m.context ?? m.limit?.context ?? m.context_window ?? meta.context ?? meta.limit?.context ?? meta.context_window ?? null,
+          context,
+          contextSource,
+          upstreamContextTokens: upstreamCtx,
+          configContext: configCtx,
+          overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
+          outputTokens: extractOutputTokens(meta),
           live: true,
           source,
           baseUrl: m.baseUrl || provider.baseUrl || null,
@@ -2024,6 +2086,7 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
     providerId: provider.id,
     timeoutMs,
     fetchImpl,
+    headers: provider.headers || null,
   });
 
   const cachedById = new Map(cached.map((m) => [m.id, m]));
@@ -2049,6 +2112,12 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
       const friendly = (m) => (m.name && m.name !== id ? m.name : null);
       const explicitFree = Boolean(liveM.free || cacheM.free || conf.free);
       const hasSource = Boolean(liveM.id || cacheM.id || conf.id);
+      const liveCtx = extractContextTokens(liveM);
+      const cacheCtx = extractContextTokens(cacheM);
+      const configCtx = extractContextTokens(conf);
+      const upstreamCtx = liveCtx ?? cacheCtx ?? null;
+      const context = configCtx ?? liveCtx ?? cacheCtx ?? null;
+      const contextSource = configCtx !== null ? 'config-override' : liveCtx !== null ? 'live-api' : cacheCtx !== null ? 'models-dev' : 'unknown';
       return {
         id,
         live: Boolean(liveM.id),
@@ -2059,26 +2128,64 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
         // `opencode models` already vetted what OpenCode can use, so only the
         // live endpoint may veto a model (stale cache flags must not).
         tools: liveM.tools !== false,
-        context: liveM.context ?? cacheM.context ?? conf.context ?? conf.limit?.context ?? null,
+        context,
+        contextSource,
+        upstreamContextTokens: upstreamCtx,
+        configContext: configCtx,
+        overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
+        outputTokens: extractOutputTokens(conf),
       };
     });
   } else if (live.ok && live.models.length) {
     source = 'live';
     entries = live.models.map((m) => {
-      const meta = cachedById.get(m.id) || configById.get(m.id);
+      const cacheEntry = cachedById.get(m.id) || null;
+      const confEntry = configById.get(m.id) || null;
+      const meta = confEntry || cacheEntry;
+      const liveCtx = extractContextTokens(m);
+      const cacheCtx = cacheEntry ? extractContextTokens(cacheEntry) : null;
+      const configCtx = confEntry ? extractContextTokens(confEntry) : null;
+      const upstreamCtx = liveCtx ?? cacheCtx ?? null;
+      const context = configCtx ?? liveCtx ?? cacheCtx ?? null;
+      const contextSource = configCtx !== null ? 'config-override' : liveCtx !== null ? 'provider-models' : cacheCtx !== null ? 'models-dev' : 'unknown';
       return {
         id: m.id,
-        name: meta && meta.name && meta.name !== meta.id ? meta.name : m.name || m.id,
+        name: meta && meta.name && meta.name !== m.id ? meta.name : m.name || m.id,
         free: Boolean(m.free || (meta && meta.free)),
         tools: m.tools !== false && (!meta || meta.tools !== false),
-        context: m.context ?? (meta && (meta.context ?? meta.limit?.context ?? meta.context_window)) ?? null,
+        context,
+        contextSource,
+        upstreamContextTokens: upstreamCtx,
+        configContext: configCtx,
+        overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
+        outputTokens: extractOutputTokens(meta),
       };
     });
     entries.push(...configExtras(new Set(entries.map((m) => m.id))));
   } else {
     source = 'cache';
-    entries = [...cached];
-    entries.push(...configExtras(new Set(entries.map((m) => m.id))));
+    entries = cached.map((m) => {
+      const confEntry = configById.get(m.id) || null;
+      const cacheCtx = extractContextTokens(m);
+      const configCtx = confEntry ? extractContextTokens(confEntry) : null;
+      const upstreamCtx = cacheCtx ?? null;
+      return {
+        ...m,
+        context: configCtx ?? cacheCtx ?? null,
+        contextSource: configCtx !== null ? 'config-override' : cacheCtx !== null ? 'models-dev' : 'unknown',
+        upstreamContextTokens: upstreamCtx,
+        configContext: configCtx,
+        overrideConflict: hasOverrideConflict(configCtx, upstreamCtx),
+        outputTokens: extractOutputTokens(confEntry),
+      };
+    });
+    const extras = configExtras(new Set(entries.map((m) => m.id))).map((m) => ({
+      ...m,
+      contextSource: extractContextTokens(m) === null ? 'unknown' : 'config-override',
+      configContext: extractContextTokens(m),
+      overrideConflict: false,
+    }));
+    entries.push(...extras);
   }
 
   const models = entries
@@ -2091,6 +2198,11 @@ export async function syncProviderCatalog({ provider, discovery, timeoutMs = SYN
       free: Boolean(m.free),
       tools: m.tools !== false,
       context: m.context ?? m.limit?.context ?? m.context_window ?? null,
+      contextSource: m.contextSource || 'unknown',
+      upstreamContextTokens: m.upstreamContextTokens ?? null,
+      configContext: m.configContext ?? null,
+      overrideConflict: Boolean(m.overrideConflict),
+      outputTokens: m.outputTokens ?? null,
       live: Boolean(m.live) || source === 'live',
       source,
     }));
@@ -2323,6 +2435,7 @@ export function modelsFromProviderConfig(config = {}, pid) {
     .map(([id, m]) => {
       const meta = m && typeof m === 'object' ? m : {};
       const pricing = normalizeFreePricing(meta);
+      const context = extractContextTokens(meta);
       return {
         id,
         modelId: id,
@@ -2330,7 +2443,11 @@ export function modelsFromProviderConfig(config = {}, pid) {
         name: typeof meta.name === 'string' && meta.name ? meta.name : id,
         free: pricing.known ? pricing.free : isFreeOpencodeModel(id, meta),
         tools: meta.tool_call !== false,
-        context: meta.limit?.context ?? meta.context ?? meta.context_window ?? null,
+        context,
+        contextSource: context === null ? 'unknown' : 'config-override',
+        configContext: context,
+        upstreamContextTokens: null,
+        outputTokens: extractOutputTokens(meta),
         source: 'config',
       };
     });

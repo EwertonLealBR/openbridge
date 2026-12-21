@@ -148,5 +148,5 @@ restores the source install.
   `git pull origin main`, and remove with `npm unlink -g openbridge`.
 
 Something failed along the way? See [Troubleshooting](troubleshooting.md)
-and [Contributing](../CONTRIBUTING.md) for running the test suite
-(`npm test` — 69 tests, zero runtime dependencies).
+and [Contributing](../CONTRIBUTING.md) for running the full `node:test` suite
+(`npm test`, zero runtime dependencies).

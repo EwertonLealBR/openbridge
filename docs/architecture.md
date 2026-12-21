@@ -38,10 +38,15 @@ and no API keys are copied or rewritten.
 
 | File | Responsibility |
 | --- | --- |
-| `bin/cli.js` | Flag parsing, preflight UI, provider/catalog discovery, proxy startup, child launch, signal forwarding, `--list` and `--version`. |
+| `bin/cli.js` | Flag parsing, preflight UI, provider/catalog discovery, proxy startup, child launch, context/statusLine setup, signal forwarding, `--list` and `--version`. |
+| `bin/statusline.js` | StatusLine helper: reads Claude Code's stdin JSON, queries the scoped context endpoint, and renders the live window, pre-turn usage, stale marker, and compact-soon hint. |
 | `src/opencode.js` | Finds OpenCode, reads active credentials (live service/DB over stale `auth.json`) and `opencode.json[c]`, queries the live service catalog (`/api/model`, `/api/provider`, `/api/credential`, 5-minute cache) with offline fallback to `opencode models`, builds the chat-model catalog, resolves the default + haiku routes, owns `state.json`, and implements the `opencode serve` bridge. |
-| `src/proxy.js` | HTTP server, model catalog endpoint, Anthropic ⇄ OpenAI request/response translation, SSE streaming, tool-call repair, routing, failover and session model pins. |
-| `src/runner.js` | Finds the `claude` executable, builds the scoped child environment, writes the isolated settings file, forwards signals, guarantees proxy shutdown. |
+| `src/proxy.js` | HTTP server, scoped `/s/<tabToken>/` routes, model catalog endpoint, context status/guard endpoints, Anthropic ⇄ OpenAI request/response translation, SSE streaming, tool-call repair, routing, failover and session model pins. |
+| `src/runner.js` | Finds the `claude` executable, builds the scoped child environment, writes the isolated settings file (including optional statusLine), forwards signals, guarantees proxy shutdown. |
+| `src/context.js` | Context metadata/usage normalization, generic provider aliases, reserve calculation, override-conflict warning, and guard/own-window env helpers. |
+| `src/context-resolver.js` | Catalog context lookup with provenance, pagination/header-aware refresh, timeout/abort, cooldown, single-flight dedupe, and config-override precedence. |
+| `src/context-tracker.js` | In-memory per-tab/per-model usage tracker with TTL eviction, bounded tab count, pure projection, and `/clear` reset heuristic. |
+| `src/serve-tool-bridge.js` | In-process MCP server bridging Claude Code tools to `opencode serve` custom agents over V2 `mcp.servers` + RPC. |
 | `src/spawn.js` | Cross-platform `spawn` helpers. Avoids `shell: true` with an args array (Node DEP0190 / command-injection hazard) and handles Windows `.cmd` shims through an explicit `cmd.exe /d /s /c` invocation. |
 | `src/ui.js` | Animated preflight, banner, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
 | `src/version.js` | Reads the package version once, for the CLI and UI. |
@@ -70,18 +75,24 @@ and no API keys are copied or rewritten.
    including on resume. Only a resolved primary override locks the session.
    Without overrides, OpenBridge uses the configured defaults, optional
    favorites and provider ranking, and restores the session model on resume.
-5. **Start the proxy.** Bind `127.0.0.1:0`; expose `/v1/models` and
-   `/v1/messages`.
-6. **Launch Claude Code.** Pass `ANTHROPIC_BASE_URL`, a local token,
-   `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>`. Launch
-   context metadata is forwarded as `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (plus
-   `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for sub-1M windows); unpinned launches use
-   the narrowest usable provider window above Claude Code's ~33k
-   auto-compaction reserve as a floor, warn if the chosen window is small or can
-   go stale after `/model`, and log the selection under `--verbose`. An explicit
-   primary selection sets `ANTHROPIC_MODEL` and supplies `--model` unless
-   Claude's own arguments already specify one. An explicit Haiku selection
-   sets the child's background model even when restoring a session.
+5. **Start the proxy.** Bind `127.0.0.1:0`; expose `/v1/models`,
+   `/v1/messages`, scoped `/s/<tabToken>/...` routes, `/openbridge/context`,
+   and `/healthz`.
+6. **Launch Claude Code.** Pass a scoped `ANTHROPIC_BASE_URL`
+   (`http://127.0.0.1:<port>/s/<tabToken>`), a local token,
+   `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>` (with the live
+   statusLine unless disabled or an existing user/project statusLine is
+   preserved). Launch context metadata is forwarded as
+   `CLAUDE_CODE_MAX_CONTEXT_TOKENS` (plus `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` for
+   sub-1M windows); unpinned launches use the narrowest usable provider window
+   above Claude Code's ~33k auto-compaction reserve as a floor, warn if the
+   chosen window is small or can go stale after `/model`, print a `-m` /
+   `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` tip when narrower than the model's own
+   window, and log the selection under `--verbose` (the selection line and
+   warnings are emitted as startup notes). An explicit primary selection sets
+   `ANTHROPIC_MODEL` and supplies `--model` unless Claude's own arguments already
+   specify one. An explicit Haiku selection sets the child's background model
+   even when restoring a session.
 7. **Cleanup.** When `claude` exits, close the proxy and any `opencode serve`
    child, restore terminal state, and exit with the child's code.
 
@@ -96,9 +107,14 @@ request to an OpenAI-compatible chat-completions request:
   provider segment in the served id; routing still forwards the exact raw
   upstream id.
 - **Tools.** Anthropic tool definitions become OpenAI function schemas on the
-  direct lane. The `opencode serve` lane serializes the same tool definitions,
-  the full multi-turn transcript (including prior `tool_use`/`tool_result`
-  blocks), and a bounded system prompt into its prompt, and parses tagged
+  direct lane. The `opencode serve` lane prefers the structured MCP tool bridge
+  (`mcp.servers.openbridge` + hidden `openbridge` agent, merged into
+  `OPENCODE_CONFIG_CONTENT`), which publishes Claude Code tools and returns
+  native `tool_use` blocks. When the installed OpenCode or route does not use
+  the bridge (for example free `opencode` models, older serve builds, injected
+  servers, or markup-only models), it serializes the same tool definitions, the
+  full multi-turn transcript (including prior `tool_use`/`tool_result` blocks),
+  and a bounded system prompt into its prompt, and parses tagged
   `<openbridge_tool_call>` JSON replies back into Anthropic `tool_use` blocks.
   Streamed tool arguments are buffered and repaired (`repairJson`) before being
   emitted to Claude Code. If a serve-lane model tries to invoke an OpenCode
@@ -116,8 +132,8 @@ For each request the proxy decides between:
 
 1. **`opencode serve` lane** — every provider owned by OpenCode's `opencode`
    integration (`opencode` free models, `console-*`, entitled `opencode-go`,
-   and keyless live providers) runs through the local OpenCode service session
-   API. `serveChat` creates a plain session (`{ title: 'openbridge' }`, no
+   and live providers exposed by the local OpenCode service) runs through the
+   local OpenCode service session API. `serveChat` creates a plain session (`{ title: 'openbridge' }`, no
    deny-all permission rules), pins the model, sends a `msg_`-idempotent
    prompt containing the bounded full conversation history, system instructions
    and client tool definitions, auto-rejects unexpected OpenCode built-in tool
@@ -190,6 +206,47 @@ and emits a compatibility warning because Claude Code can reject prompts locally
 before OpenBridge sees them. `/clear`, `/model`, and resume never rewrite the
 running process's window; `--verbose` logs the selected window and `/context`
 is the runtime check.
+
+### Scoped tabs and live context
+
+Each `openbridge claude` launch may use a scoped base URL
+`http://127.0.0.1:<port>/s/<tabToken>`; the proxy validates the opaque token,
+attaches the tab identity, and rewrites internally to the standard `/v1/*`
+paths. The scoped `GET /s/<tabToken>/openbridge/context` endpoint returns
+metadata-only context state for that tab, optionally projecting a selected
+`?model=` without modifying prompt history — it is a strictly pure projection:
+no tab creation, `activeModel`/usage writes, or TTL/`updatedAt` mutation.
+`src/context.js` normalises provider context fields (including generic aliases
+like `max_context_length`, `inputTokenLimit`, `max_output_length`, and
+`top_provider.max_completion_tokens`) and token usage (cached tokens counted
+once), and `src/context-resolver.js` preserves provenance (`live-api`,
+`provider-models`, `models-dev`, `cache`, `config-override`, `unknown`) with
+bounded single-flight refresh for missing/stale models, cooldown, timeout,
+abort, richer-metadata merge, and config-override precedence (local config
+wins; upstream value is retained for accurate conflict warnings). Provider
+`/models` fetch follows pagination (up to 5 pages), forwards provider headers,
+and enriches live-service entries with direct provider metadata when context is
+missing. `src/context-tracker.js` keeps per-tab/per-model usage in memory only
+(TTL eviction; never written to `state.json`), ignores background/auxiliary
+requests for model/turn updates, resets only the cleared tab for a same-session
+drop to one fresh message after a multi-message conversation, and updates once
+per winning completed response across direct, serve, and native lanes. Native
+SSE/JSON usage capture merges only non-null fields and flushes decoder/trailing
+events. A pre-flight guard rejects known-limit overflows with a 400
+`invalid_request_error` at `budget = limit - reserve` before dispatch and
+reports that effective budget in the message; unknown limits pass through and
+`OPENBRIDGE_CONTEXT_GUARD=0` disables the guard. Per-launch isolated
+`--settings` may install `bin/statusline.js` (disabled with
+`OPENBRIDGE_DISABLE_STATUSLINE=1`; an existing custom statusLine from user
+settings or project `.claude/settings.json` / `.claude/settings.local.json` is
+preserved unless `OPENBRIDGE_STATUSLINE_OVERRIDE=1`). Before the first completed
+turn the status line shows Claude Code's stdin `current_usage` /
+`total_input_tokens` with a `[pre-turn]` marker instead of a zero tracker
+baseline. Claude Code's built-in `/context` denominator remains launch-frozen;
+use `openbridge -m <provider>/<model> claude --resume <session-id>` (flags
+before `claude`) to start a fresh process with the new model's window and
+preserved history. Upstream limitations are tracked in issues #180 (frozen
+`/context` on `/model`) and #181 (`/clear` baseline).
 
 The same file stores `favorites: [{ provider, modelId, addedAt, note? }]`
 (deduplicated case-insensitively, capped at 50). Favorite writes use the shared
@@ -364,19 +421,21 @@ Process-tree cleanup is shared by `opencode serve` and `opencode models`:
 
 ## Testing
 
-`test/proxy.test.js` is a dependency-free `node:test` suite covering:
+`npm test` runs the dependency-free `node:test` suites under `test/*.test.js`:
 
 - model-id serving and normalization
 - routing and provider failover
-- live service catalog sync, credential priority, console/keyless providers and `opencode-go` gating
+- live service catalog sync, credential priority, console providers and `opencode-go` gating
 - `serveChat` full-history/tool prompt serialization, tool-call parsing, permission auto-reject, quota messaging, failover status propagation, and dead-server recovery
 - SSE conversion, tool-call repair, think-tag stripping
 - per-session model isolation and resume
 - truncation recovery and timeout rejection
-- poisoned-pin healing and compliance checks (no keyless public-lane/spoofed identity code)
+- context metadata/aliases, resolver refresh/cooldown/single-flight, tracker isolation/reset/tab caps, scoped proxy context routes, overflow guard, native SSE usage capture, statusLine rendering, and statusLine settings preservation
+- poisoned-pin healing and compliance checks (no retired keyless public-lane/spoofed identity code)
 
-Run it with `npm test`. No network or external service is required: upstream
-calls are stubbed.
+No network or external service is required: upstream calls are stubbed and local
+loopback servers exercise the real proxy. POSIX-only permission tests skip on
+Windows.
 
 ## Extending
 
