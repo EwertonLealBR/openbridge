@@ -3063,8 +3063,8 @@ test('spawn helpers: Windows .cmd shims use cmd.exe /d /s /c with shell:false an
   assert.deepEqual(syncCall.args.slice(0, 3), ['/d', '/s', '/c']);
   assert.equal(syncCall.args.length, 4);
   assert.match(syncCall.args[3], /"C:\\Program Files\\claude\\claude\.cmd"/);
-  assert.match(syncCall.args[3], /"C:\\Users\\Some Name\\s\.json"/);
-  assert.match(syncCall.args[3], /"hi there"/);
+  assert.match(syncCall.args[3], /\^\^\^"C:\\Users\\Some Name\\s\.json\^\^\^"/);
+  assert.match(syncCall.args[3], /\^\^\^"hi there\^\^\^"/);
   assert.equal(syncCall.opts.shell, false);
 
   // Direct .exe on Windows still spawns directly with shell:false.

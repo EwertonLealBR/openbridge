@@ -26,16 +26,15 @@ export function resolveExecutablePath(binary, platform = process.platform) {
   return raw;
 }
 
+const CMD_SPECIAL_CHARS = /[\s"&|<>^()%!]/;
+const CMD_META_CHARS = /([()%!^"<>&|])/g;
+
 /** Quote one argument for a command line interpreted by cmd.exe. */
 export function quoteCmdArg(arg) {
-  let s = String(arg ?? '');
-  if (s === '') return '""';
-  if (!/[\s"&|<>^()]/.test(s)) return s;
-  // Double quotes protect cmd metacharacters (& | < > ^ ( )) from the outer
-  // cmd.exe pass; MSVCRT-style escaping keeps embedded quotes/backslashes
-  // intact when the .cmd shim forwards "%*" to the underlying program.
-  s = s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1');
-  return `"${s}"`;
+  const s = String(arg ?? '');
+  if (s !== '' && !CMD_SPECIAL_CHARS.test(s)) return s;
+  const quoted = `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`;
+  return quoted.replace(CMD_META_CHARS, '^^^$1');
 }
 
 /** Build the { file, args } invocation for a Windows .cmd/.bat shim. */
