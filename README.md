@@ -263,7 +263,13 @@ wherever a model id is accepted, for example `openbridge -m fast claude`.
 as a comma-separated list:
 
 ```bash
+# macOS / Linux
 OPENBRIDGE_ALIASES='fast=google/gemini-2.5-flash,smart=nvidia/nvidia/nemotron-3-ultra-550b-a55b' openbridge -m fast claude
+```
+```powershell
+# Windows PowerShell
+$env:OPENBRIDGE_ALIASES = 'fast=google/gemini-2.5-flash,smart=nvidia/nvidia/nemotron-3-ultra-550b-a55b'
+openbridge -m fast claude
 ```
 
 Aliases named `background`, `haiku`, `small-fast`, `auxiliary`, or `subagent`
@@ -407,7 +413,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_LIVE_CATALOG=0` | Skip the live OpenCode service catalog and use the offline fallback (`opencode models` + provider `/models` + cache) |
 | `OPENBRIDGE_OFFLINE=1` | Skip the live OpenCode service catalog without contacting or spawning the local service; doctor reports offline status |
 | `OPENBRIDGE_REFRESH=1` | Request `opencode models --refresh` during offline/fallback catalog sync (does not bypass the live service cache; use `--refresh` for that) |
-| `OPENBRIDGE_SYNC_TIMEOUT_MS` | Per-provider `/models` timeout in ms (default 2000) |
+| `OPENBRIDGE_SYNC_TIMEOUT_MS` | Timeout in ms for the live `/models` catalog sync on `--list` and launch (default 2000); the doctor `--probe` catalog check uses a fixed 2000 ms probe timeout and does not read this variable |
 | `OPENBRIDGE_SERVE_PROMPT_MAX_CHARS` | Character budget for the `opencode serve` prompt containing system instructions, tool definitions, and conversation history (default 64000, min 512, max 240000; keeps the newest user turn, compresses reminders/tool schemas and older turns first) |
 | `OPENBRIDGE_SERVE_TIMEOUT_MS` | Outer timeout for an `opencode serve` run in ms (default 900000 = 15 minutes; clamped 100–3600000); streaming requests emit SSE keepalives while waiting |
 | `OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` | No-progress inactivity cap before the first `opencode serve` output in ms (default 300000 = 5 minutes; clamped 100–3600000 and bounded by the outer timeout) |
@@ -434,6 +440,12 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
+
+Relative paths in `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and
+`XDG_STATE_HOME` resolve against the home directory; the explicit OpenCode path
+variables (`OPENCODE_AUTH_JSON`, `OPENCODE_HOME`, `OPENCODE_MODELS_PATH`,
+`OPENCODE_STATE_DIR`, `OPENCODE_SERVICE_JSON`) and `CLAUDE_PATH` are used as
+provided.
 
 ## Local API
 
@@ -566,8 +578,9 @@ OpenBridge is deliberately small:
 - **Free model returned 429** — if it is a genuine quota refusal, the message
   includes the reset time and retry guidance. Try another live free model or a
   connected provider with `/model`. For offline catalog issues, run
-  `OPENBRIDGE_LIVE_CATALOG=0 openbridge --list` or check the warning from
-  `openbridge --list --verbose`.
+  `OPENBRIDGE_LIVE_CATALOG=0 openbridge --list` on macOS/Linux or
+  `$env:OPENBRIDGE_LIVE_CATALOG=0; openbridge --list` on Windows PowerShell, or
+  check the warning from `openbridge --list --verbose`.
 - **`/model` list is empty** — the session must be launched *through*
   OpenBridge. If `ANTHROPIC_BASE_URL` was set by hand, the local proxy is not
   there to serve the catalog.

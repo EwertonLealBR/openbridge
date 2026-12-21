@@ -48,7 +48,8 @@ and no API keys are copied or rewritten.
 | `src/context-tracker.js` | In-memory per-tab/per-model usage tracker with TTL eviction, bounded tab count, pure projection, and `/clear` reset heuristic. |
 | `src/serve-tool-bridge.js` | In-process MCP server bridging Claude Code tools to `opencode serve` custom agents over V2 `mcp.servers` + RPC. |
 | `src/spawn.js` | Cross-platform `spawn` helpers. Avoids `shell: true` with an args array (Node DEP0190 / command-injection hazard) and handles Windows `.cmd` shims through an explicit `cmd.exe /d /s /c` invocation. |
-| `src/ui.js` | Animated preflight, banner, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
+| `src/ui.js` | Animated preflight, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
+| `src/banner.js` | Startup wordmark and bridge-arch banner rendering, ANSI color/depth handling, and non-TTY, CI and narrow-terminal fallbacks. |
 | `src/version.js` | Reads the package version once, for the CLI and UI. |
 
 ## Startup sequence

@@ -61,7 +61,8 @@ src/context-resolver.js  live catalog context lookup with refresh/cooldown
 src/context-tracker.js   in-memory per-tab context usage tracker
 src/serve-tool-bridge.js MCP tool bridge for opencode serve models
 src/spawn.js             safe cross-platform spawning (no shell:true + args)
-src/ui.js                banner, preflight UI, color/TTY degradation
+src/ui.js                preflight UI, summary panel, color/TTY degradation
+src/banner.js            startup wordmark/arch banner and ANSI color/depth fallbacks
 src/version.js           single package-version read
 test/*.test.js           dependency-free node:test suites
 docs/                    installation, architecture, troubleshooting
