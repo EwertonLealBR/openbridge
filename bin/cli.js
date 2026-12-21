@@ -658,6 +658,16 @@ async function doList(flags) {
     return;
   }
   const { initial, small } = routes;
+  const favorites = readFavorites({ env: process.env });
+  const catalog = buildModelCatalog(sync.models, {
+    defaultRoute: initial,
+    favorites,
+    warn: (m) => process.stderr.write(`${m}\n`),
+  });
+  const providerModelCounts = new Map();
+  for (const entry of catalog.entries) {
+    providerModelCounts.set(entry.provider, (providerModelCounts.get(entry.provider) || 0) + 1);
+  }
   const lines = [];
   lines.push('OpenCode installation:');
   lines.push(`  binary: ${install.binary || '(not on PATH)'}`);
@@ -673,8 +683,9 @@ async function doList(flags) {
   lines.push(`Providers (${connected.length} connected):`);
   for (const p of connected) {
     const s = sync.summary.find((x) => x.provider === p.id);
-    const count = s ? `${s.count} models (${s.source})` : 'no catalog';
-    const mark = s && s.count ? '+' : '~';
+    const modelCount = providerModelCounts.get(p.id) || 0;
+    const count = s ? `${modelCount} models (${s.source})` : 'no catalog';
+    const mark = s && modelCount ? '+' : '~';
     lines.push(`  ${mark} ${p.id} (connected${p.routable ? '' : ', unsupported protocol'}) — ${count}`);
   }
   lines.push('');
@@ -699,19 +710,15 @@ async function doList(flags) {
   } else {
     lines.push('Default route: (none resolved) — pass --model <provider>/<model> or connect a provider');
   }
-  const favorites = readFavorites({ env: process.env });
-  const catalog = buildModelCatalog(sync.models, {
-    defaultRoute: initial,
-    favorites,
-    warn: (m) => process.stderr.write(`${m}\n`),
-  });
   const listed = flags.favorites ? catalog.entries.filter((e) => e.isFavorite) : catalog.entries;
   lines.push('', `Models (${listed.length} ${flags.favorites ? 'favorite' : 'chat-capable'} across providers):`);
   for (const m of listed.slice(0, 40)) lines.push(`  ${m.id}${m.name && m.name !== m.modelId ? ` — ${m.name}` : ''}${m.isFavorite ? ' [favorite]' : ''}`);
   if (listed.length > 40) lines.push(`  … and ${listed.length - 40} more`);
 
   process.stdout.write(`${lines.join('\n')}\n`);
-  process.exitCode = initial ? 0 : 1;
+  const emptyFavorites = flags.favorites && listed.length === 0;
+  if (emptyFavorites) process.stderr.write('openbridge: no favorite models match the current catalog\n');
+  process.exitCode = initial && !emptyFavorites ? 0 : 1;
 }
 
 async function main() {
