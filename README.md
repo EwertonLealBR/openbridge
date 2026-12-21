@@ -425,6 +425,7 @@ More detail, including the session state machine and truncation recovery:
 | `OPENCODE_MODELS_PATH` | Alternate `models.json` cache path (checked before default cache locations) |
 | `OPENCODE_STATE_DIR` | Alternate OpenCode state directory containing `service.json` (checked after `OPENCODE_SERVICE_JSON` and before `XDG_STATE_HOME`) |
 | `OPENCODE_SERVICE_JSON` | Explicit path to the running OpenCode service descriptor (`service.json`; highest precedence) |
+| `OPENCODE_CONFIG_CONTENT` | Inline OpenCode config JSON passed to `opencode serve`; the serve tool bridge merges its MCP server and agent into it and never replaces your value. A value that is not a JSON object disables the bridge for that run, and the prompt-tag tool fallback applies |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
