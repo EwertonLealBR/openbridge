@@ -54,6 +54,16 @@ openbridge --list
 Valid config files continue to load and merge; the invalid file is excluded
 until it can be parsed. JSONC comments and trailing commas are supported.
 
+## Serve tool bridge stays disabled
+
+When `OPENCODE_CONFIG_CONTENT` cannot be parsed as JSON or is not a JSON
+object, the native MCP tool bridge is skipped for that run. The bridge logs
+`[openbridge] serve tool bridge disabled: <reason>` (visible with `--verbose`),
+where the reason is `OPENCODE_CONFIG_CONTENT is not valid JSON` or
+`OPENCODE_CONFIG_CONTENT is not a JSON object`. The prompt-tag
+`<openbridge_tool_call>` tool fallback still applies, so the model can call
+tools through the text prompt instead of the MCP bridge.
+
 ## A provider is not connected or is disabled
 
 `openbridge --list --provider <id>` lists only that provider. If the ID is
