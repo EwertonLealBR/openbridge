@@ -345,6 +345,15 @@ They are removed on normal exit and signal shutdown; a startup sweep removes
 stale launch-settings files/directories older than 24 hours left by crashes
 while preserving fresh ones and `state.json`.
 
+The guard for the user's own `settings.json` waits up to two seconds for
+its lock. If it cannot acquire the lock, it skips capture and repair for
+that attempt. A live selection capture may itself be waiting on the state
+lock, so only unowned legacy locks expire after five seconds. Both guards
+check the acquisition token before releasing a lock. If stale recovery
+moves a replacement lock, it attempts to restore it with an exclusive hard
+link. If another writer took the path or the filesystem cannot create the
+link, recovery leaves the displaced file at its unique `.stale` path.
+
 Process-tree cleanup is shared by `opencode serve` and `opencode models`:
 
 - **POSIX (Linux/macOS):** children are spawned in their own process group
