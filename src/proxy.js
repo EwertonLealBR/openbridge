@@ -3315,7 +3315,10 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
     });
     const emitCommittedError = async (outcome) => {
       if (!res.headersSent) return outcome;
-      const errorType = outcome.committedErrorType || outcome.type || 'api_error';
+      // Even a keepalive commits the headers. Both serve deadlines must
+      // signal a non-retryable error in the stream itself from here on.
+      const { headers: _headers, ...committed } = outcome;
+      const errorType = outcome.status === 504 ? 'invalid_request_error' : outcome.type || 'api_error';
       if (liveCommitted) {
         // A message_start was already streamed: report the failure in place
         // instead of opening a second message.
@@ -3327,7 +3330,7 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
       }
       if (typeof writeEvent?.drain === 'function') await writeEvent.drain();
       await endResponse(res);
-      return { ...outcome, headersSent: true };
+      return { ...committed, type: errorType, headersSent: true };
     };
     if (serveQuota) {
       let retryMs = Number.isFinite(err && err.retryAfterMs) ? err.retryAfterMs : null;
@@ -3362,10 +3365,6 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         ok: false,
         status: 504,
         type: 'api_error',
-        // Once headers are committed the x-should-retry header can no longer
-        // reach Claude Code. invalid_request_error is non-retryable after a
-        // stream has produced content (unlike api_error/overloaded_error).
-        committedErrorType: 'invalid_request_error',
         message,
         headers: { 'x-should-retry': 'false' },
         authFailure: false,
