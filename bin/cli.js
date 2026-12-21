@@ -164,6 +164,7 @@ ENVIRONMENT
   OPENCODE_HOME                               alternate OpenCode data root (after XDG_DATA_HOME)
   OPENCODE_MODELS_PATH                        alternate models cache path
   OPENCODE_STATE_DIR / OPENCODE_SERVICE_JSON  alternate state dir / explicit service.json path
+  OPENCODE_CONFIG_CONTENT                     inline OpenCode config JSON; the serve tool bridge merges into it (a non-object value skips the bridge)
   CLAUDE_PATH                                 explicit claude executable path
 
 Everything stays local: the proxy binds to 127.0.0.1 on an OS-assigned port,
