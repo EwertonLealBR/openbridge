@@ -284,6 +284,11 @@ Two failure modes are handled explicitly:
   tools, emits the buffered text and retries through `serveChat` at the next
   consecutive index. It surfaces an error if that recovery also fails.
 
+When the MCP bridge receives a tool call, `serveChat` waits for 120 ms of quiet
+after the most recent call, even if a normal message poll wakes up sooner.
+Calls received during the final narration read join the same batch. This is
+a bounded collection window. Calls after session detachment cannot join it.
+
 `serveChat` polls an `opencode serve` session until the latest assistant message
 is terminal (its `idle` item, or a stable completed legacy message), rejects on
 timeout or inactivity rather than returning a partial message, and never
