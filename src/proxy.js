@@ -63,6 +63,7 @@ export function normalizeModelId(id) {
   return ref;
 }
 
+const SESSION_PIN_RETRY_DELAY_MS = 100;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -2974,7 +2975,7 @@ export function resolveSafeBackgroundRoute({ defaultRoute, haikuRoute, requested
 /** Pick a provider/model failover target for a background/alias 401/403. */
 async function selectFailoverRoute({ requestedRoute, defaultRoute, haikuRoute, providers, invalidProviders, catalog, sessionId, opts, log }) {
   try {
-    const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts) : null;
+    const sessionRef = sessionId ? await lookupSessionModelRef(sessionId, opts, { log }) : null;
     if (sessionRef) {
       const parsed = parseModelRef(sessionRef, { providers, defaultRoute, haikuRoute, aliasMap: catalog?.aliasMap });
       const sameAsCurrent = parsed && parsed.provider === requestedRoute.provider && parsed.modelId === requestedRoute.modelId;
@@ -3877,24 +3878,31 @@ function resolveRequestSessionId(body, opts, req) {
   );
 }
 
-async function lookupSessionModelRef(sessionId, opts, { withMeta = false } = {}) {
+// Only the error code is logged: state errors can carry file paths.
+function describeStateError(err) {
+  return err?.code || err?.name || 'error';
+}
+
+async function lookupSessionModelRef(sessionId, opts, { withMeta = false, log = () => {} } = {}) {
   if (!sessionId) return null;
   const lookup = typeof opts.readSessionModel === 'function' ? opts.readSessionModel : (sid) => readSessionModelAsync(sid, { env: opts.stateEnv || process.env });
   try {
     const hit = await lookup(sessionId);
     const model = !hit ? null : typeof hit === 'string' ? normalizeServedModel(hit) : hit.model ? normalizeServedModel(hit.model) : (hit.provider && hit.modelId ? normalizeServedModel(null, hit.provider, hit.modelId) : null);
     return !model ? null : withMeta ? { model, revision: Number.isInteger(hit?.revision) ? hit.revision : 0 } : model;
-  } catch {
+  } catch (err) {
+    log(`[openbridge] session pin lookup failed (${describeStateError(err)}); continuing without a stored pin`);
     return null;
   }
 }
 
-async function saveSessionModelSelection(opts, payload) {
+async function saveSessionModelSelection(opts, payload, log = () => {}) {
   try {
     if (typeof opts.rememberSessionModel === 'function') return await opts.rememberSessionModel(payload);
     if (typeof opts.rememberModel === 'function') return await opts.rememberModel(payload);
     return await rememberSessionModelAsync({ ...payload, env: opts.stateEnv || process.env });
-  } catch {
+  } catch (err) {
+    log(`[openbridge] session pin save failed (${describeStateError(err)})`);
     return false; // remembering is best effort
   }
 }
@@ -3945,7 +3953,7 @@ async function handleMessages(req, res, opts, log) {
   const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
   const requestedModel = rawModel || servedModelId(defaultRoute.provider, defaultRoute.modelId);
   const sessionId = resolveRequestSessionId(body, opts, req);
-  const storedPin = await lookupSessionModelRef(sessionId, opts, { withMeta: true });
+  const storedPin = await lookupSessionModelRef(sessionId, opts, { withMeta: true, log });
   const storedSessionModel = storedPin ? storedPin.model : null;
   const expectedRevision = storedPin ? storedPin.revision : 0;
   const parseOpts = { providers, defaultRoute, haikuRoute, aliasMap: catalog.aliasMap, customAliases: opts.customAliases };
@@ -4118,19 +4126,35 @@ async function handleMessages(req, res, opts, log) {
   let failedOver = false;
   let failoverReason = null;
   let successfulRoutePersisted = false;
+  let routePersistAttempted = false;
   const persistSuccessfulRoute = async () => {
     const heal = !oneOffPinBypass && (failedOver || (storedSessionModel && !storedUsable && !opts.lockModel));
     const selection = pendingSessionSelection && !opts.lockModel;
-    if (successfulRoutePersisted || !sessionId || (!heal && !selection)) return;
-    successfulRoutePersisted = true;
-    await saveSessionModelSelection(opts, {
+    if (successfulRoutePersisted || routePersistAttempted || !sessionId || (!heal && !selection)) return;
+    // beforeResponse and the post-outcome call both target the same turn;
+    // run the explicit two-attempt policy once per turn.
+    routePersistAttempted = true;
+    // Only a confirmed save counts as persisted; one retry covers a transient
+    // write failure within this turn. A revision/model conflict also returns
+    // false and simply leaves the newer stored pin untouched.
+    const payload = {
       sessionId,
       provider: current.provider,
       modelId: current.modelId,
       model: servedModelId(current.provider, current.modelId),
       expectedRevision: selection ? pendingSessionSelection.expectedRevision : expectedRevision,
       expectedModel: selection ? pendingSessionSelection.expectedModel : storedSessionModel,
-    });
+    };
+    for (let attempt = 1; attempt <= 2 && !successfulRoutePersisted; attempt++) {
+      // A short pause gives a briefly held state lock time to clear before the retry.
+      if (attempt > 1) await new Promise((resolve) => setTimeout(resolve, SESSION_PIN_RETRY_DELAY_MS));
+      const saved = await saveSessionModelSelection(opts, payload, log);
+      if (saved === true) {
+        successfulRoutePersisted = true;
+      } else if (attempt === 2) {
+        log(`[openbridge] session pin for ${servedModelId(current.provider, current.modelId)} was not saved after 2 attempts`);
+      }
+    }
     if (saveGlobalDefault) {
       try {
         await rememberModelSelectionAsync({ provider: current.provider, modelId: current.modelId, env: opts.stateEnv || process.env });
