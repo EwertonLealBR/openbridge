@@ -1664,15 +1664,26 @@ function downstreamAbort(req, res) {
  * `downstreamSignal` is combined in so a client disconnect cancels the
  * upstream request too; `settled()` clears the timer and every listener added.
  */
-function upstreamTimeout(ms = 15 * 60 * 1000, downstreamSignal = null) {
+function upstreamTimeout({ upstreamTimeoutMs, streamIdleTimeoutMs }, downstreamSignal) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(new Error('upstream timeout')), ms);
-  if (typeof timer.unref === 'function') timer.unref();
+  const expire = () => ctrl.abort(new Error('upstream timeout'));
+  let timer = setTimeout(expire, upstreamTimeoutMs);
+  timer.unref?.();
   const combined = combineAbortSignals([ctrl.signal, downstreamSignal]);
   return {
     signal: combined.signal,
+    // Only a successful SSE response replaces the absolute request deadline.
+    startStream() {
+      clearTimeout(timer);
+      timer = setTimeout(expire, streamIdleTimeoutMs);
+      timer.unref?.();
+      return (chunk) => {
+        if (chunk.byteLength && !combined.signal.aborted) timer?.refresh();
+      };
+    },
     settled: () => {
       clearTimeout(timer);
+      timer = null;
       combined.cleanup();
     },
   };
@@ -1719,7 +1730,7 @@ function collectSafeRelayHeaders(headers, { includeContentType = true } = {}) {
   return out;
 }
 
-async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer', extraHeaders = {}, downstreamSignal = null }) {
+async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, res, fetchImpl, log, authScheme = 'bearer', extraHeaders = {}, downstreamSignal = null, opts }) {
   const headers = {
     ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
     'content-type': 'application/json',
@@ -1763,7 +1774,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     ...(Array.isArray(body.messages) ? { messages: sanitizedMessages } : {}),
   };
 
-  const timeout = upstreamTimeout(undefined, downstreamSignal);
+  const timeout = upstreamTimeout(opts, downstreamSignal);
   let up;
   try {
     up = await fetchImpl(`${baseUrl}/messages`, {
@@ -1824,6 +1835,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   const reader = up.body.getReader();
   let cancelled = false;
   const isSseResponse = String(upType || '').toLowerCase().includes('text/event-stream');
+  const progress = body.stream && isSseResponse ? timeout.startStream() : null;
   const sseDecoder = new TextDecoder();
   const jsonDecoder = new TextDecoder();
   let sseRemainder = '';
@@ -1869,15 +1881,13 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
     } catch { /* already closed */ }
   };
-  const onDownstreamAbort = () => cancelReader();
-  if (downstreamSignal) {
-    if (downstreamSignal.aborted) onDownstreamAbort();
-    else downstreamSignal.addEventListener('abort', onDownstreamAbort, { once: true });
-  }
+  if (timeout.signal.aborted) cancelReader();
+  else timeout.signal.addEventListener('abort', cancelReader, { once: true });
   try {
-    while (!downstreamSignal?.aborted) {
+    while (!timeout.signal.aborted) {
       const { done: rDone, value } = await reader.read();
-      if (rDone) break;
+      if (rDone || timeout.signal.aborted) break;
+      progress?.(value);
       if (isSseResponse) captureSseUsage(sseDecoder.decode(value, { stream: true }));
       else if (jsonText.length < 2_000_000) jsonText += jsonDecoder.decode(value, { stream: true });
       if (!res.destroyed) {
@@ -1900,11 +1910,12 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     if (downstreamSignal?.aborted) cancelReader();
     else log(`[openbridge] passthrough stream error: ${err.message}`);
   } finally {
-    downstreamSignal?.removeEventListener?.('abort', onDownstreamAbort);
+    timeout.signal.removeEventListener('abort', cancelReader);
     timeout.settled();
     if (!res.writableEnded && !res.destroyed) res.end();
   }
   if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
+  if (timeout.signal.aborted) return { ok: false, status: 504, type: 'api_error', message: 'OpenBridge: upstream timed out' };
   if (!capturedUsage && jsonText) {
     try {
       const parsed = JSON.parse(jsonText + jsonDecoder.decode());
@@ -1966,10 +1977,10 @@ function closeSocketAfterResponse(req, res) {
   }
 }
 
-/** Deliver a body-limit 413 exactly once, then close the connection cleanly. */
+/** Deliver a body-limit error exactly once, then close the connection cleanly. */
 function sendBodyLimitError(req, res, err) {
   if (!res.writableEnded && !res.destroyed) {
-    sendAnthropicError(res, 413, 'invalid_request_error', err.message, { connection: 'close' });
+    sendAnthropicError(res, err.statusCode, 'invalid_request_error', err.message, { connection: 'close' });
   }
   closeSocketAfterResponse(req, res);
 }
@@ -2131,10 +2142,19 @@ function safeParseJson(text) {
 // runaway request can never buffer the old 256 MB inline.
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024;
 
-/** Resolve body/image limits: explicit opts win over the environment. */
-function resolveBodyLimits(opts = {}) {
+// Node treats delays above the signed 32-bit range as a 1 ms timeout.
+function timerMs(value) {
+  const ms = positiveInt(value);
+  return ms && ms <= 2147483647 ? ms : null;
+}
+
+/** Resolve request limits: explicit opts win over the environment. */
+function resolveRequestLimits(opts = {}) {
   const env = opts.stateEnv || process.env;
   return {
+    bodyIdleTimeoutMs: timerMs(opts.bodyIdleTimeoutMs) ?? timerMs(env.OPENBRIDGE_BODY_IDLE_TIMEOUT_MS) ?? 30000,
+    upstreamTimeoutMs: timerMs(opts.upstreamTimeoutMs) ?? timerMs(env.OPENBRIDGE_UPSTREAM_TIMEOUT_MS) ?? 900000,
+    streamIdleTimeoutMs: timerMs(opts.streamIdleTimeoutMs) ?? timerMs(env.OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS) ?? 900000,
     maxBodyBytes:
       positiveInt(opts.maxBodyBytes) ??
       positiveInt(env?.OPENBRIDGE_MAX_BODY_BYTES) ??
@@ -2161,7 +2181,7 @@ function declaredContentLength(req) {
  * crosses the limit; the request is paused instead of destroyed so the caller
  * can still deliver a complete 413 response on the same socket.
  */
-function readBody(req, limit = DEFAULT_MAX_BODY_BYTES) {
+function readBody(req, { maxBodyBytes: limit, bodyIdleTimeoutMs }) {
   return new Promise((resolve, reject) => {
     const tooLarge = () => httpError(413, `OpenBridge: request body exceeds the ${limit}-byte limit`);
     const declared = declaredContentLength(req);
@@ -2173,33 +2193,36 @@ function readBody(req, limit = DEFAULT_MAX_BODY_BYTES) {
     }
     const chunks = [];
     let size = 0;
-    let settled = false;
-    const onError = (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
+    const finish = (err) => {
+      clearTimeout(timer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('aborted', onAbort);
+      req.off('close', onAbort);
+      req.off('error', finish);
+      if (err) {
+        req.once('error', () => {}); // an aborted request can emit a late ECONNRESET
+        req.pause(); // let the caller flush the error before closing the socket
+        reject(err);
+      } else {
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      }
     };
     const onData = (chunk) => {
-      if (settled) return;
       size += chunk.length;
-      if (size > limit) {
-        settled = true;
-        req.removeListener('data', onData);
-        req.removeListener('end', onEnd);
-        req.pause(); // no more accumulation; keep the socket for the 413
-        reject(tooLarge());
-        return;
-      }
+      if (size > limit) return finish(tooLarge());
+      if (chunk.length) timer.refresh();
       chunks.push(chunk);
     };
-    const onEnd = () => {
-      if (settled) return;
-      settled = true;
-      resolve(Buffer.concat(chunks).toString('utf8'));
-    };
+    const onEnd = () => finish();
+    const onAbort = () => finish(httpError(400, 'OpenBridge: request body aborted'));
+    const timer = setTimeout(() => finish(httpError(408, 'OpenBridge: request body timed out')), bodyIdleTimeoutMs);
+    timer.unref?.();
     req.on('data', onData);
     req.on('end', onEnd);
-    req.on('error', onError);
+    req.once('aborted', onAbort);
+    req.once('close', onAbort);
+    req.once('error', finish);
   });
 }
 
@@ -2441,7 +2464,7 @@ async function handleRequest(req, res, opts, log) {
       return;
     }
     try {
-      const raw = await readBody(req, opts.maxBodyBytes);
+      const raw = await readBody(req, opts);
       const body = safeParseJson(raw);
       if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) {
         throw Object.assign(new Error('Request body must be valid JSON with a messages array'), { statusCode: 400 });
@@ -2462,7 +2485,7 @@ async function handleRequest(req, res, opts, log) {
       res.writeHead(200, JSON_HDR);
       res.end(JSON.stringify({ input_tokens: est }));
     } catch (err) {
-      if (err.statusCode === 413) sendBodyLimitError(req, res, err);
+      if (err.statusCode === 413 || err.statusCode === 408) sendBodyLimitError(req, res, err);
       else sendAnthropicError(res, err.statusCode || 500, 'invalid_request_error', err.message);
     }
     return;
@@ -2880,6 +2903,7 @@ async function attemptRoute({
 
   if (useNative) {
     const outcome = await relayAnthropicNative({
+      opts,
       body,
       targetModel: target,
       baseUrl,
@@ -2908,7 +2932,7 @@ async function attemptRoute({
       ? { 'x-api-key': provider.token, 'anthropic-version': '2023-06-01' }
       : { authorization: `Bearer ${provider.token}` };
 
-  const timeout = upstreamTimeout(undefined, downstreamSignal);
+  const timeout = upstreamTimeout(opts, downstreamSignal);
   const send = async (payload) => {
     const response = await fetchImpl(`${baseUrl}/chat/completions`, {
       method: 'POST',
@@ -2975,10 +2999,22 @@ async function attemptRoute({
 
   if (openaiBody.stream) {
     let served;
+    let response = up;
     try {
+      // Both the live bridge and buffered background requests consume this body.
+      if (up.body && /text\/event-stream/i.test(up.headers.get('content-type'))) {
+        const progress = timeout.startStream();
+        const stream = up.body.pipeThrough(new TransformStream({
+          transform(chunk, controller) {
+            progress(chunk);
+            controller.enqueue(chunk);
+          },
+        }), { signal: timeout.signal });
+        response = new Response(stream, { headers: up.headers });
+      }
       served = await writeLaneResponse({
         res,
-        up,
+        up: response,
         requestBody: body,
         requestedModel: servingModel,
         writeEvent,
@@ -2991,6 +3027,8 @@ async function attemptRoute({
       });
     } finally {
       timeout.settled(); // response fully consumed — no pending timer at exit
+      // The live bridge can return at [DONE] before the transport reaches EOF.
+      if (response !== up && !response.body.locked) response.body.cancel().catch(() => {});
     }
     if (served?.aborted) {
       return downstreamSignal?.aborted ? downstreamAborted() : { ok: false, status: 504, type: 'api_error', message: 'OpenBridge: upstream timed out while streaming' };
@@ -3911,7 +3949,7 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
  */
 async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false, signal = null, downstreamSignal = null }) {
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
-  const isSse = ctype.includes('text/event-stream');
+  const isSse = /text\/event-stream/i.test(ctype);
   const aborted = () => Boolean(signal?.aborted || downstreamSignal?.aborted);
   const drain = async () => {
     if (typeof writeEvent.drain === 'function') await writeEvent.drain(signal);
@@ -4114,9 +4152,9 @@ async function handleMessages(req, res, opts, log) {
   } = opts;
   let raw;
   try {
-    raw = await readBody(req, opts.maxBodyBytes);
+    raw = await readBody(req, opts);
   } catch (err) {
-    if (err.statusCode === 413) {
+    if (err.statusCode === 413 || err.statusCode === 408) {
       sendBodyLimitError(req, res, err);
       return;
     }
@@ -4825,7 +4863,7 @@ export function startProxy(opts) {
   } : null;
 
   const sharedOpts = {
-    ...resolveBodyLimits(opts),
+    ...resolveRequestLimits(opts),
     providers,
     defaultRoute,
     haikuRoute,
