@@ -2527,6 +2527,7 @@ const SERVE_RUN_FAILURE_CODES = new Set([
   'SERVE_RUN_INTERRUPTED',
   'SERVE_EMPTY_ANSWER',
   'SERVE_PERMISSION_REJECTED',
+  'SERVE_TOOL_BLOCKED',
   'PROMPT_FAILED',
 ]);
 
@@ -3476,14 +3477,35 @@ async function handleServeLane({ res, body, route, provider, opts, log, requeste
         serveFailed: true,
       });
     }
+    if (err && err.code === 'SERVE_TOOL_BLOCKED') {
+      const tool = typeof err.tool === 'string' && err.tool
+        ? err.tool.replace(/[^\w.:-]/g, '?').slice(0, 64)
+        : 'interactive tool';
+      const status = typeof err.toolStatus === 'string' && err.toolStatus
+        ? ` (status: ${err.toolStatus.replace(/[^\w.:-]/g, '?').slice(0, 32)})`
+        : '';
+      const message = `OpenBridge: OpenCode built-in "${tool}" tool is waiting for interactive input${status} in a headless session. OpenBridge cannot answer it; reply in text or use Claude Code's AskUserQuestion instead. Run the model inside OpenCode, or pick another connected provider model with /model.`;
+      return await emitCommittedError({
+        ok: false,
+        status: 504,
+        type: 'api_error',
+        message,
+        headers: { 'x-should-retry': 'false' },
+        authFailure: false,
+        serveFailed: true,
+      });
+    }
     if (err && err.code === 'SERVE_STALLED') {
       const phase = err.phase === 'first_progress' ? 'first_progress' : 'mid_stream';
       const seconds = formatServeTimeoutSeconds(err.timeoutMs, err.elapsedMs);
       const modelLabel = route.modelId || servedModelId(route.provider, route.modelId);
+      const lastTool = typeof err.lastToolName === 'string' && err.lastToolName
+        ? `; last tool: ${err.lastToolName.replace(/[^\w.:/-]/g, '?').slice(0, 64)}${err.lastToolState ? ` (${String(err.lastToolState).replace(/[^\w.:-]/g, '?').slice(0, 32)})` : ''}`
+        : '';
       const message =
         phase === 'first_progress'
-          ? `OpenBridge: OpenCode model run stalled before first output${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}). Run the model inside OpenCode, or pick another connected provider model with /model.`
-          : `OpenBridge: OpenCode model run stopped progressing${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}). Run the model inside OpenCode, or pick another connected provider model with /model.`;
+          ? `OpenBridge: OpenCode model run stalled before first output${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}${lastTool}). Run the model inside OpenCode, or pick another connected provider model with /model.`
+          : `OpenBridge: OpenCode model run stopped progressing${seconds ? ` after ${seconds}s` : ''} (model: ${modelLabel}${lastTool}). Run the model inside OpenCode, or pick another connected provider model with /model.`;
       return await emitCommittedError({
         ok: false,
         status: 504,

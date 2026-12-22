@@ -3162,14 +3162,15 @@ const CLAUDE_CONTROL_TAGS = [
   'local-command-caveat',
   'command-name',
   'command-message',
-  'command-args',
   'local-command-stdout',
 ];
+const CLAUDE_COMMAND_ARGS_BLOCK_RE = /<command-args\b[^>]*>[\s\S]*?<\/command-args>/gi;
+const CLAUDE_COMMAND_ARGS_RE = /<command-args\b[^>]*>([\s\S]*?)<\/command-args>/gi;
 const CLAUDE_CONTROL_BLOCK_RE = new RegExp(
   `<(${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>[\\s\\S]*?<\\/\\1>`,
   'gi',
 );
-const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${CLAUDE_CONTROL_TAGS.join('|')})\\b[^>]*>`, 'gi');
+const CLAUDE_CONTROL_TAG_ONLY_RE = new RegExp(`</?(?:${[...CLAUDE_CONTROL_TAGS, 'command-args'].join('|')})\\b[^>]*>`, 'gi');
 const SERVE_BRIDGE_PROMPT =
   'You are a helpful coding assistant answering through OpenBridge, the gateway between Claude Code and OpenCode. Follow the conversation history and the latest user request.';
 const SERVE_TEXT_ONLY_PROMPT =
@@ -3202,10 +3203,24 @@ function truncateMiddle(text, maxChars) {
   return value.slice(0, head) + marker + (tail > 0 ? value.slice(-tail) : '');
 }
 
-/** Remove Claude Code local-command/control blocks from one text fragment. */
+/** Remove Claude Code local-command wrappers while preserving prompt-bearing /command args. */
 function stripClaudeControlBlocks(text) {
   if (typeof text !== 'string' || !text) return '';
-  return text.replace(CLAUDE_CONTROL_BLOCK_RE, '').replace(CLAUDE_CONTROL_TAG_ONLY_RE, '').trim();
+  let value = text;
+  const localCommandEcho = /<local-command-stdout\b/i.test(value);
+  if (localCommandEcho) {
+    value = value.replace(CLAUDE_COMMAND_ARGS_BLOCK_RE, '');
+  } else if (value.includes('<command-args')) {
+    value = value.replace(CLAUDE_COMMAND_ARGS_RE, (_, inner) => {
+      const args = String(inner || '').trim();
+      return args ? `\n${args}\n` : '';
+    });
+  }
+  return value
+    .replace(CLAUDE_CONTROL_BLOCK_RE, '')
+    .replace(CLAUDE_CONTROL_TAG_ONLY_RE, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .trim();
 }
 
 /** Extract visible system text from an Anthropic system field. */
@@ -3896,6 +3911,12 @@ export const DEFAULT_SERVE_STALL_TIMEOUT_MS = 180000;
 const MIN_SERVE_TIMEOUT_MS = 100;
 const MAX_SERVE_TIMEOUT_MS = 3600000;
 const MAX_CONSECUTIVE_SERVE_POLL_FAILURES = 3;
+const HEADLESS_SESSION_PERMISSIONS = [
+  { action: 'question', resource: '*', effect: 'deny' },
+];
+const DEFAULT_INTERACTIVE_TOOL_GRACE_MS = 5000;
+const MAX_QUESTION_FORM_CANCELS = 6;
+const ACTIVE_INTERACTIVE_TOOL_STATES = new Set(['pending', 'streaming', 'running']);
 
 /** Resolve the outer serve-run timeout from OPENBRIDGE_SERVE_TIMEOUT_MS. */
 export function resolveServeTimeoutMs(env = process.env) {
@@ -3948,6 +3969,7 @@ export async function serveChat({
   pollMs = 750,
   firstProgressTimeoutMs = null,
   stallTimeoutMs = null,
+  interactiveToolGraceMs = DEFAULT_INTERACTIVE_TOOL_GRACE_MS,
   requestTimeoutMs = 15000,
   enqueueTimeoutMs = requestTimeoutMs,
   deleteTimeoutMs = 5000,
@@ -3987,7 +4009,17 @@ export async function serveChat({
   let progressSignature = '';
   let lastMsgId = null;
   let partialChars = 0;
+  let lastToolName = null;
+  let lastToolState = null;
   let promptInfo = { chars: 0, truncated: false, newestUserTrimmed: false };
+  const interactiveGraceMs =
+    Number.isFinite(Number(interactiveToolGraceMs)) && Number(interactiveToolGraceMs) > 0
+      ? Math.floor(Number(interactiveToolGraceMs))
+      : DEFAULT_INTERACTIVE_TOOL_GRACE_MS;
+  let questionFormEndpointUnavailable = false;
+  let lastQuestionFormIssue = null;
+  let questionFormCancels = 0;
+  const questionActiveSince = new Map();
   const logServeDiagnostic = (reason, phase, idleMs = 0) => {
     const payload = {
       model: modelId,
@@ -3999,6 +4031,8 @@ export async function serveChat({
       phase,
       lastMsgId: lastMsgId || null,
       partialChars,
+      lastToolName,
+      lastToolState,
       sessionTitle,
     };
     log(`[openbridge] opencode serve ${reason} ${JSON.stringify(payload)}`);
@@ -4176,6 +4210,61 @@ export async function serveChat({
     }
   };
 
+  /** List pending OpenCode question forms so the bridge can cancel them headlessly. */
+  const listQuestionForms = async (sessionId) => {
+    if (questionFormEndpointUnavailable) return [];
+    try {
+      const listed = await call('GET', `/api/session/${sessionId}/form`);
+      if (!listed.ok) {
+        if (listed.status === 404) {
+          questionFormEndpointUnavailable = true;
+          return [];
+        }
+        const issue = `HTTP ${listed.status}`;
+        if (issue !== lastQuestionFormIssue) {
+          lastQuestionFormIssue = issue;
+          log(`[openbridge] opencode serve question form check failed (${issue})`);
+        }
+        return [];
+      }
+      lastQuestionFormIssue = null;
+      const forms = Array.isArray(listed.json?.data)
+        ? listed.json.data
+        : Array.isArray(listed.json) ? listed.json : [];
+      return forms.filter((form) =>
+        form && typeof form.id === 'string' && form.id
+        && (form.metadata?.kind === 'question' || form.title === 'Questions'));
+    } catch (err) {
+      if (err && err.code === 'SERVE_CANCELLED') throw err;
+      const issue = err && err.message ? err.message : String(err);
+      if (issue !== lastQuestionFormIssue) {
+        lastQuestionFormIssue = issue;
+        log(`[openbridge] opencode serve question form check failed: ${issue}`);
+      }
+      return [];
+    }
+  };
+
+  const cancelQuestionForm = async (sessionId, formId) => {
+    const reason =
+      'OpenBridge headless session: interactive questions are unavailable. Continue without asking the user; reply in text or use the provided client tools.';
+    try {
+      const replied = await call(
+        'DELETE',
+        `/api/session/${sessionId}/form/${encodeURIComponent(formId)}?message=${encodeURIComponent(reason)}`,
+      );
+      if (!replied.ok) {
+        log(`[openbridge] opencode serve question form cancel failed (HTTP ${replied.status})`);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      if (err && err.code === 'SERVE_CANCELLED') throw err;
+      log(`[openbridge] opencode serve question form cancel failed: ${err.message}`);
+      return false;
+    }
+  };
+
   const preConnectCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH']);
   const reconcileTimeoutMs =
     Number.isFinite(deleteTimeoutMs) && deleteTimeoutMs > 0
@@ -4250,7 +4339,11 @@ export async function serveChat({
     sessionTitle = `openbridge:${randomUUID()}`;
     let created;
     const createSession = (extra = {}) =>
-      call('POST', '/api/session', { title: sessionTitle, ...extra });
+      call('POST', '/api/session', {
+        title: sessionTitle,
+        permissions: HEADLESS_SESSION_PERMISSIONS,
+        ...extra,
+      });
     try {
       created = await createSession(useBridge ? { agent: SERVE_BRIDGE_AGENT } : {});
       if (useBridge && !created.ok) {
@@ -4319,6 +4412,9 @@ export async function serveChat({
     progressSignature = '';
     lastMsgId = null;
     partialChars = 0;
+    lastToolName = null;
+    lastToolState = null;
+    questionActiveSince.clear();
     let lastText = '';
     let stableCompleteKey = null;
     let consecutivePollFailures = 0;
@@ -4352,7 +4448,13 @@ export async function serveChat({
       const id =
         part.id || part.callID || part.toolCallId || part.callId || `part:${index}:${name}`;
       const input = (stateObj && (stateObj.input ?? stateObj.args)) ?? part.input ?? part.args ?? null;
-      return { id: String(id), name, state: String(state || ''), input };
+      const timeObj = part.time && typeof part.time === 'object' ? part.time : null;
+      const timeToken = timeObj
+        ? [timeObj.created, timeObj.ran, timeObj.completed, timeObj.updated]
+          .filter((value) => Number.isFinite(Number(value)))
+          .join('/')
+        : '';
+      return { id: String(id), name, state: String(state || ''), input, timeToken };
     };
     let streamKey = null;
     let textEmitted = 0;
@@ -4428,13 +4530,19 @@ export async function serveChat({
       let reasoningChars = 0;
       let toolSteps = 0;
       let assistantId = null;
+      const toolSignatures = [];
       for (const item of assistants) {
         const id = item.id || item.info?.id || null;
         if (id) assistantId = id;
         textChars += rawAssistantText(item).length;
         reasoningChars += rawAssistantReasoning(item).length;
         serveMessageParts(item).forEach((part, index) => {
-          if (serveToolPartInfo(part, index)) toolSteps += 1;
+          const info = serveToolPartInfo(part, index);
+          if (!info) return;
+          toolSteps += 1;
+          lastToolName = info.name;
+          lastToolState = info.state;
+          toolSignatures.push(`${info.id}:${info.state}${info.timeToken ? `:${info.timeToken}` : ''}`);
         });
       }
       const idle = serveIdleItem(ordered);
@@ -4445,7 +4553,7 @@ export async function serveChat({
         .map((item) => `${serveMessageKind(item)}:${item?.outcome || ''}:${item?.error || item?.info?.error ? 1 : 0}`)
         .join(',');
       const hasProgress = textChars > 0 || reasoningChars > 0 || toolSteps > 0;
-      const signature = `${assistantId || ''}|${assistants.length}|${textChars}|${reasoningChars}|${toolSteps}|${idle ? `idle:${idle.outcome || ''}` : ''}|${errorState ? 'error' : ''}|${statusKey}`;
+      const signature = `${assistantId || ''}|${assistants.length}|${textChars}|${reasoningChars}|${toolSteps}|${toolSignatures.join(',')}|${idle ? `idle:${idle.outcome || ''}` : ''}|${errorState ? 'error' : ''}|${statusKey}`;
       if (signature !== progressSignature) {
         progressSignature = signature;
         lastProgressAt = Date.now();
@@ -4455,6 +4563,34 @@ export async function serveChat({
       partialChars = textChars + reasoningChars;
       return hasProgress;
     };
+
+    const activeQuestionParts = (ordered) => {
+      const assistants = ordered.filter((item) => serveMessageKind(item) === 'assistant');
+      if (!assistants.length) return [];
+      const newest = assistants[assistants.length - 1];
+      const messageId = newest.id || newest.info?.id || null;
+      const active = [];
+      serveMessageParts(newest).forEach((part, index) => {
+        const info = serveToolPartInfo(part, index);
+        if (!info || String(info.name).toLowerCase() !== 'question') return;
+        const status = String(info.state || '').toLowerCase();
+        if (!ACTIVE_INTERACTIVE_TOOL_STATES.has(status)) return;
+        active.push({ ...info, status, messageId });
+      });
+      return active;
+    };
+    const questionBlockedError = (entry) => new OpenBridgeError(
+      `opencode serve built-in "${entry.name}" tool is waiting for interactive input (status: ${entry.status})`,
+      {
+        code: 'SERVE_TOOL_BLOCKED',
+        tool: entry.name,
+        toolStatus: entry.status,
+        lastMessageId: entry.messageId || lastMsgId,
+        partialChars,
+        phase: progressStarted ? 'mid_stream' : 'first_progress',
+        elapsedMs: pollStartedAt === null ? 0 : Math.max(0, Date.now() - pollStartedAt),
+      },
+    );
     const assertNotStalled = () => {
       const now = Date.now();
       if (pollStartedAt === null || now >= deadline) return;
@@ -4463,10 +4599,14 @@ export async function serveChat({
       const idleMs = Math.max(0, now - lastProgressAt);
       if (idleMs < timeoutMsForPhase) return;
       logServeDiagnostic('stalled', phase, idleMs);
+      const safeTool = lastToolName
+        ? `${String(lastToolName).replace(/[^\w.:/-]/g, '?').slice(0, 64)}${lastToolState ? `/${String(lastToolState).replace(/[^\w.:-]/g, '?').slice(0, 32)}` : ''}`
+        : '';
+      const toolSuffix = safeTool ? ` (last tool: ${safeTool})` : '';
       const error = new OpenBridgeError(
         phase === 'first_progress'
-          ? `opencode serve stalled before first output after ${timeoutMsForPhase}ms`
-          : `opencode serve stopped progressing after ${timeoutMsForPhase}ms`,
+          ? `opencode serve stalled before first output after ${timeoutMsForPhase}ms${toolSuffix}`
+          : `opencode serve stopped progressing after ${timeoutMsForPhase}ms${toolSuffix}`,
         {
           code: 'SERVE_STALLED',
           phase,
@@ -4475,6 +4615,8 @@ export async function serveChat({
           timeoutMs: timeoutMsForPhase,
           lastMessageId: lastMsgId,
           partialChars,
+          lastToolName,
+          lastToolState,
         },
       );
       throw error;
@@ -4580,6 +4722,50 @@ export async function serveChat({
       updateProgress(ordered);
       const textOut = latestAssistantText(ordered);
       if (textOut) lastText = textOut;
+
+      // OpenCode's built-in question tool creates a session form and waits for
+      // an interactive answer. Headless sessions cannot answer it: cancel the
+      // form so the model can continue, and fail fast with a typed error if a
+      // question part still stays active after a short grace window.
+      const activeQuestions = activeQuestionParts(ordered);
+      if (activeQuestions.length) {
+        const forms = await listQuestionForms(sessionId);
+        let cancelledAny = false;
+        for (const form of forms) {
+          if (questionFormCancels >= MAX_QUESTION_FORM_CANCELS) break;
+          if (await cancelQuestionForm(sessionId, form.id)) {
+            questionFormCancels += 1;
+            cancelledAny = true;
+            log(`[openbridge] opencode serve auto-cancelled OpenCode question form ${form.id}`);
+          }
+        }
+        if (cancelledAny) {
+          questionActiveSince.clear();
+          assertNotStalled();
+          continue;
+        }
+        if (questionFormCancels >= MAX_QUESTION_FORM_CANCELS) {
+          throw questionBlockedError(activeQuestions[0]);
+        }
+        const now = Date.now();
+        const activeIds = new Set(activeQuestions.map((entry) => entry.id));
+        for (const key of [...questionActiveSince.keys()]) {
+          if (!activeIds.has(key)) questionActiveSince.delete(key);
+        }
+        for (const entry of activeQuestions) {
+          const since = questionActiveSince.get(entry.id);
+          if (since === undefined) {
+            questionActiveSince.set(entry.id, now);
+            continue;
+          }
+          if (now - since >= interactiveGraceMs) {
+            throw questionBlockedError(entry);
+          }
+        }
+        assertNotStalled();
+        continue;
+      }
+      if (questionActiveSince.size) questionActiveSince.clear();
 
       // Surface a pending permission before terminal/empty evaluation so it
       // becomes a clear rejection error rather than SERVE_EMPTY_ANSWER.
