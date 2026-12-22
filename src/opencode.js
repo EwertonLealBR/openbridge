@@ -883,29 +883,27 @@ export function modelFamily(modelId) {
 }
 
 /**
- * Find a custom provider in opencode.json. With `wantId`, only that provider
- * is considered; otherwise the first custom/baseURL provider wins.
+ * Find a custom provider in opencode.json for an explicit `wantId`.
  * Base URL may live at the top level or under `options` (opencode's config shape).
+ * Entries without a non-empty string base URL are ignored.
  */
 function findCustomProvider(config, wantId) {
+  if (!wantId || typeof wantId !== 'string') return null;
   const providers = mergedProviderMap(config);
-  for (const [id, p] of Object.entries(providers)) {
-    if (!p || typeof p !== 'object') continue;
-    if (wantId && id !== wantId) continue;
-    const options = p.options && typeof p.options === 'object' ? p.options : {};
-    const baseUrl =
-      p.baseURL || p.base_url || p.apiBase || p.api_base || p.base ||
-      options.baseURL || options.base_url || options.apiBase || options.api_base;
-    if (p.type === 'custom' || (baseUrl && typeof baseUrl === 'string')) {
-      return {
-        id,
-        name: p.name || id,
-        baseUrl: String(baseUrl).replace(/\/+$/, ''),
-        apiKey: p.apiKey || p.api_key || p.apikey || options.apiKey || options.api_key || options.apikey || null,
-      };
-    }
-  }
-  return null;
+  const p = Object.hasOwn(providers, wantId) ? providers[wantId] : null;
+  if (!p || typeof p !== 'object') return null;
+  const options = p.options && typeof p.options === 'object' ? p.options : {};
+  const rawBase =
+    p.baseURL || p.base_url || p.apiBase || p.api_base || p.base ||
+    options.baseURL || options.base_url || options.apiBase || options.api_base;
+  const baseUrl = typeof rawBase === 'string' ? rawBase.trim().replace(/\/+$/, '') : '';
+  if (!baseUrl) return null;
+  return {
+    id: wantId,
+    name: p.name || wantId,
+    baseUrl,
+    apiKey: p.apiKey || p.api_key || p.apikey || options.apiKey || options.api_key || options.apikey || null,
+  };
 }
 
 /** Classify a models-cache provider entry's wire protocol. */
@@ -990,7 +988,7 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
       : credential
         ? credential.source
         : 'live-catalog';
-  } else if (custom) {
+  } else if (custom && !((cacheEntry?.api || PROVIDER_DIRECTORY[pid]?.baseUrl) && (PROVIDER_DIRECTORY[pid]?.compat || classifyProviderCompat(cacheEntry)))) {
     baseUrl = custom.baseUrl;
     compat = 'openai';
     token =
@@ -1074,7 +1072,7 @@ async function resolveProviderUpstream({ pid, discovery, auth, config, configMod
       model = picked;
       modelSource = 'opencode models cache';
       catalog = scoped;
-    } else if (custom) {
+    } else if (custom && !((cacheEntry?.api || PROVIDER_DIRECTORY[pid]?.baseUrl) && (PROVIDER_DIRECTORY[pid]?.compat || classifyProviderCompat(cacheEntry)))) {
       // Custom providers define their models in opencode.json, not the cache.
       const entry = mergedProviderMap(config)[pid];
       const map = entry && typeof entry === 'object' ? entry.models : null;
@@ -1500,6 +1498,20 @@ export function providerConnection({ pid, discovery, env = process.env }) {
 
   const cache = discovery.modelsCache && typeof discovery.modelsCache === 'object' ? discovery.modelsCache : {};
   const config = discovery.config || {};
+  const entry = cache[pid];
+  const dir = PROVIDER_DIRECTORY[pid] || {};
+  const builtInBase = entry?.api || dir.baseUrl || null;
+  const builtInCompat = dir.compat || classifyProviderCompat(entry);
+  if (builtInBase && builtInCompat) {
+    return {
+      baseUrl: String(builtInBase).replace(/\/+$/, ''),
+      compat: builtInCompat,
+      protocol: builtInCompat === 'anthropic' ? 'anthropic-messages' : 'openai-chat',
+      integrationID: pid,
+      authScheme: builtInCompat === 'anthropic' ? 'x-api-key' : 'bearer',
+      nativeAnthropic: builtInCompat === 'anthropic',
+    };
+  }
   const custom = findCustomProvider(config, pid);
   if (custom) {
     return {
@@ -1511,19 +1523,7 @@ export function providerConnection({ pid, discovery, env = process.env }) {
       nativeAnthropic: false,
     };
   }
-  const entry = cache[pid];
-  const dir = PROVIDER_DIRECTORY[pid] || {};
-  const baseUrl = entry?.api || dir.baseUrl || null;
-  const compat = dir.compat || classifyProviderCompat(entry);
-  if (!baseUrl || !compat) return {};
-  return {
-    baseUrl: String(baseUrl).replace(/\/+$/, ''),
-    compat,
-    protocol: compat === 'anthropic' ? 'anthropic-messages' : 'openai-chat',
-    integrationID: pid,
-    authScheme: compat === 'anthropic' ? 'x-api-key' : 'bearer',
-    nativeAnthropic: compat === 'anthropic',
-  };
+  return {};
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,9 +1891,11 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
     // opencode-go exists only when the live catalog exposes an entitled Go
     // workspace; an env key or shared workspace key alone is not enough.
     if (pid === 'opencode-go' && !(lp && Array.isArray(lp.models) && lp.models.length > 0)) return;
-    // When the live service catalog is available it is authoritative: hidden
-    // and unentitled providers (e.g. opencode-go with no workspace) disappear.
-    if (hasLiveCatalog && !lp) return;
+    // When the live service catalog is available it is authoritative for
+    // OpenCode-managed and auth-store entries; env and custom opencode.json
+    // providers stay available unless explicitly disabled or opencode-go.
+    const allowWithoutLiveCatalog = info.source === 'env' || info.source === 'opencode.json';
+    if (hasLiveCatalog && !lp && !allowWithoutLiveCatalog) return;
     if (lp && (!Array.isArray(lp.models) || lp.models.length === 0)) return;
     const conn = providerConnection({ pid, discovery, env });
     const token = info.token || '';
@@ -1957,6 +1959,9 @@ export function listConnectedProviders({ discovery, env = process.env } = {}) {
   const providersCfg = mergedProviderMap(config);
   for (const pid of Object.keys(providersCfg)) {
     if (byId.has(pid)) continue;
+    const entry = cache[pid];
+    const dir = PROVIDER_DIRECTORY[pid] || {};
+    if ((entry?.api || dir.baseUrl) && (dir.compat || classifyProviderCompat(entry))) continue;
     const custom = findCustomProvider(config, pid);
     if (!custom) continue;
     const token = custom.apiKey || pickSecret(auth[pid]) || findSecretDeep(auth[pid]) || firstEnv(env, envKeyNamesFor(pid, cache[pid])) || null;
