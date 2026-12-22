@@ -78,7 +78,10 @@ tarball attached to GitHub Releases. Anything under `assets/`, `docs/`,
 ## Coding style
 
 - ES modules, two-space indent, single quotes, semicolons.
-- Prefer small pure helpers; keep functions focused and files below ~800 lines.
+- Add new behavior as small, focused helpers with tests; keep functions narrow
+  rather than growing large ones. The protocol-boundary modules (`src/proxy.js`,
+  `src/opencode.js`) are intentionally large (see "Small, single-purpose modules"
+  in `docs/architecture.md`); do not split them just to meet a file-size limit.
 - Never mutate shared objects: return new objects/arrays.
 - Handle errors at the boundary and include a user-actionable message. Log
   details only when `--verbose` is active.
