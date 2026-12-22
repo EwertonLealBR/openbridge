@@ -8853,7 +8853,7 @@ test('live service catalog: spawns a short-lived serve when service.json is miss
   const offlineHome = await mkdtemp(join(tmpdir(), 'ob-offline-'));
   t.after(() => rm(offlineHome, { recursive: true, force: true }));
   await mkdir(join(offlineHome, '.local', 'state', 'opencode'), { recursive: true });
-  await writeFile(join(offlineHome, '.local', 'state', 'opencode', 'service.json'), JSON.stringify({ url: 'http://offline.test:1', password: 'pw' }));
+  await writeFile(join(offlineHome, '.local', 'state', 'opencode', 'service.json'), JSON.stringify({ url: 'http://127.0.0.1:1', password: 'pw' }));
   const offline = await fetchOpencodeServiceCatalog({
     homedir: offlineHome,
     env: {},
