@@ -43,10 +43,8 @@ test('auth invalidation is scoped per provider+model and expires after TTL', asy
       }));
     });
   });
-  t.after(() => upstream.close());
 
   const cacheHome = await mkdtemp(join(tmpdir(), 'ob-inv-'));
-  t.after(() => rm(cacheHome, { recursive: true, force: true }));
   const proxy = await startProxy({
     providers: new Map([
       ['p1', { id: 'p1', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, token: 'k', compat: 'openai' }],
@@ -60,7 +58,12 @@ test('auth invalidation is scoped per provider+model and expires after TTL', asy
     authInvalidationTtlMs: 60,
     stateEnv: { XDG_CACHE_HOME: cacheHome },
   });
-  t.after(() => proxy.close());
+  t.after(async () => {
+    await proxy.close();
+    upstream.closeAllConnections?.();
+    upstream.close();
+    await rm(cacheHome, { recursive: true, force: true });
+  });
 
   // 401 on p1/m-bad fails over to p1/m-good on the same provider.
   const first = await sendMsg(proxy.port, {
@@ -112,10 +115,8 @@ test('background alias failover and lockModel never overwrite an explicit sessio
       usage: { prompt_tokens: 1, completion_tokens: 1 },
     }));
   });
-  t.after(() => { failing.close(); ok.close(); });
 
   const cacheHome = await mkdtemp(join(tmpdir(), 'ob-pin-heal-'));
-  t.after(() => rm(cacheHome, { recursive: true, force: true }));
   const stateEnv = { XDG_CACHE_HOME: cacheHome };
 
   // Explicit pin on session s-bg points to p1/m-explicit while a separate
@@ -136,7 +137,6 @@ test('background alias failover and lockModel never overwrite an explicit sessio
     ],
     stateEnv,
   });
-  t.after(() => proxyBg.close());
   const bgRes = await sendMsg(proxyBg.port, {
     model: 'pbad/m-haiku-bad',
     stream: false,
@@ -162,7 +162,15 @@ test('background alias failover and lockModel never overwrite an explicit sessio
     lockModel: true,
     stateEnv,
   });
-  t.after(() => proxyLock.close());
+  t.after(async () => {
+    await proxyBg.close();
+    await proxyLock.close();
+    failing.closeAllConnections?.();
+    ok.closeAllConnections?.();
+    failing.close();
+    ok.close();
+    await rm(cacheHome, { recursive: true, force: true });
+  });
   const lockRes = await sendMsg(proxyLock.port, {
     model: 'p1/m-explicit',
     stream: false,
@@ -195,10 +203,8 @@ test('credential-level 401 mentioning a model name still skips the dead token ac
       usage: { prompt_tokens: 1, completion_tokens: 1 },
     }));
   });
-  t.after(() => { dead.close(); ok.close(); });
 
   const cacheHome = await mkdtemp(join(tmpdir(), 'ob-cred-scope-'));
-  t.after(() => rm(cacheHome, { recursive: true, force: true }));
   const proxy = await startProxy({
     providers: new Map([
       ['p1', { id: 'p1', baseUrl: `http://127.0.0.1:${dead.address().port}/v1`, token: 'dead-shared-key', compat: 'openai' }],
@@ -213,7 +219,14 @@ test('credential-level 401 mentioning a model name still skips the dead token ac
     authInvalidationTtlMs: null,
     stateEnv: { XDG_CACHE_HOME: cacheHome },
   });
-  t.after(() => proxy.close());
+  t.after(async () => {
+    await proxy.close();
+    dead.closeAllConnections?.();
+    ok.closeAllConnections?.();
+    dead.close();
+    ok.close();
+    await rm(cacheHome, { recursive: true, force: true });
+  });
 
   const res = await sendMsg(proxy.port, {
     model: 'p1/m-bad',
