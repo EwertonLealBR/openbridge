@@ -4171,12 +4171,33 @@ export async function serveChat({
       signal.addEventListener('abort', onAbort, { once: true });
     });
 
+  const expectedModelId = modelId;
+  const normalizeServeModelId = (value) => {
+    const raw = typeof value === 'string' ? value.trim() : '';
+    if (!raw) return '';
+    const prefix = providerID ? `${providerID}/` : '';
+    const stripped = prefix && raw.toLowerCase().startsWith(prefix.toLowerCase()) ? raw.slice(prefix.length) : raw;
+    return stripped.toLowerCase();
+  };
+  let modelMismatch = null;
+  let loggedModelMismatch = false;
   /** The model actually used by the run, as reported by the serve messages. */
   const modelIdFrom = (ordered, fallback) => {
     for (let i = ordered.length - 1; i >= 0; i -= 1) {
       if (serveMessageKind(ordered[i]) !== 'assistant') continue;
       const id = ordered[i]?.model?.id || ordered[i]?.info?.model?.id;
-      if (typeof id === 'string' && id) return id;
+      if (typeof id === 'string' && id) {
+        const expectedNorm = normalizeServeModelId(expectedModelId);
+        const reportedNorm = normalizeServeModelId(id);
+        if (expectedNorm && reportedNorm && expectedNorm !== reportedNorm) {
+          modelMismatch = { requested: expectedModelId, served: id };
+          if (!loggedModelMismatch) {
+            loggedModelMismatch = true;
+            log(`[openbridge] opencode serve model mismatch: requested "${expectedModelId}" but server reported "${id}"`);
+          }
+        }
+        return id;
+      }
     }
     return fallback;
   };
@@ -4678,7 +4699,7 @@ export async function serveChat({
           `[openbridge] opencode serve ${modelId} finished after ${Math.round(elapsed / 1000)}s with a text-only reply and no <openbridge_tool_call> tool calls`,
         );
       }
-      return payload;
+      return modelMismatch ? { ...payload, modelMismatch } : payload;
     };
     while (Date.now() < deadline) {
       checkCancelled();
@@ -4698,6 +4719,24 @@ export async function serveChat({
             undefined,
             Math.min(Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0 ? requestTimeoutMs : 5000, 5000),
           );
+          if (!listedNow.ok) {
+            const message = `opencode serve could not list messages after bridge tool call (HTTP ${listedNow.status})`;
+            log(`[openbridge] ${message}`);
+            throw new OpenBridgeError(message, {
+              code: 'SERVE_POLL_FAILED',
+              errorStatus: listedNow.status,
+              hint: listedNow.text ? String(listedNow.text).slice(0, 200) : undefined,
+            });
+          }
+          if (!listedNow.json || typeof listedNow.json !== 'object') {
+            const message = 'opencode serve returned non-JSON message list after bridge tool call';
+            log(`[openbridge] ${message}`);
+            throw new OpenBridgeError(message, {
+              code: 'SERVE_POLL_FAILED',
+              errorStatus: listedNow.status,
+              hint: listedNow.text ? String(listedNow.text).slice(0, 200) : undefined,
+            });
+          }
           const itemsNow = Array.isArray(listedNow.json?.data)
             ? listedNow.json.data
             : Array.isArray(listedNow.json)
@@ -4710,7 +4749,8 @@ export async function serveChat({
             if (reportedModel) modelId = reportedModel;
           }
         } catch (err) {
-          if (err && err.code === 'SERVE_CANCELLED') throw err;
+          if (err && (err.code === 'SERVE_CANCELLED' || err.code === 'SERVE_POLL_FAILED')) throw err;
+          log(`[openbridge] opencode serve message poll after bridge tool call failed: ${err?.message || err}`);
         }
         const served = parseServeToolCalls(narration || '', allowedTools);
         // Calls can also arrive while the final narration request is in flight.
