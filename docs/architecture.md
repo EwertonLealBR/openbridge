@@ -78,7 +78,12 @@ and no API keys are copied or rewritten.
    favorites and provider ranking, and restores the session model on resume.
 5. **Start the proxy.** Bind `127.0.0.1:0`; expose `/v1/models`,
    `/v1/messages`, scoped `/s/<tabToken>/...` routes, `/openbridge/context`,
-   and `/healthz`.
+   and `/healthz`. Each launch generates a random 256-bit proxy token; the two
+   `POST` message endpoints require it (Bearer or `x-api-key`, constant-time
+   comparison) and `Content-Type: application/json`, while all endpoints reject
+   any `Origin` header and non-loopback `Host` values. `/healthz`, `/v1/models`,
+   and `/openbridge/context` stay unauthenticated on loopback so statusLine and
+   local diagnostics work without extra headers.
 6. **Launch Claude Code.** Pass a scoped `ANTHROPIC_BASE_URL`
    (`http://127.0.0.1:<port>/s/<tabToken>`), a local token,
    `ANTHROPIC_DEFAULT_*_MODEL`, and `--settings <isolated file>` (with the live
