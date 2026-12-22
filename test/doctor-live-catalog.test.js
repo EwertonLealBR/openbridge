@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -144,6 +144,28 @@ async function makeDoctorEnv(t, servicePort) {
   return { root, home, env };
 }
 
+async function makeFakeOpencode(root) {
+  const bin = join(root, 'bin');
+  const script = join(root, 'fake-opencode.cjs');
+  const log = join(root, 'opencode-args.log');
+  await mkdir(bin, { recursive: true });
+  await writeFile(log, '');
+  await writeFile(script, [
+    "const { appendFileSync } = require('node:fs');",
+    "appendFileSync(process.env.OPENBRIDGE_TEST_LOG, process.argv.slice(2).join(' ') + '\\n');",
+    "if (process.argv[2] === '--version') process.stdout.write('2.6.3\\n');",
+    "if (process.argv[2] === 'models') process.stdout.write('opencode/big-pickle\\n');",
+  ].join('\n'));
+  const shim = join(bin, process.platform === 'win32' ? 'opencode.cmd' : 'opencode');
+  if (process.platform === 'win32') {
+    await writeFile(shim, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+  } else {
+    await writeFile(shim, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+    await chmod(shim, 0o755);
+  }
+  return { bin, log };
+}
+
 const providersCheck = (report) => report.checks.find((c) => c.id === 'providers');
 
 function runCli(env, ...args) {
@@ -215,6 +237,55 @@ test('doctor honors OPENBRIDGE_LIVE_CATALOG=0 and OPENBRIDGE_OFFLINE=1 without c
   assert.match(offline.detail, /; offline$/);
   assert.match(offline.detail, /1 connected \(opencode\)/);
   assert.equal(requests.length, before, 'offline mode must not query the live service');
+});
+
+test('doctor without a live service stays read-only even when OPENBRIDGE_REFRESH is set', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  const { root, env } = await makeDoctorEnv(t, null);
+  const fake = await makeFakeOpencode(root);
+  const doctorEnv = {
+    ...env,
+    PATH: fake.bin,
+    PATHEXT: process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD',
+    OPENBRIDGE_REFRESH: '1',
+    OPENBRIDGE_TEST_LOG: fake.log,
+  };
+
+  const report = await runDoctor({ env: doctorEnv });
+  const providers = providersCheck(report);
+  const calls = await readFile(fake.log, 'utf8');
+  assert.equal(providers.status, 'WARN');
+  assert.match(providers.detail, /model readiness not verified/);
+  assert.match(providers.hint, /doctor --probe/);
+  assert.doesNotMatch(calls, /models/);
+  assert.doesNotMatch(calls, /serve|refresh/i);
+});
+
+test('doctor --probe honors OPENBRIDGE_SYNC_TIMEOUT_MS for provider checks', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  let modelRequests = 0;
+  const server = await startServer((req) => {
+    if (String(req.url || '').endsWith('/models')) modelRequests += 1;
+    // Keep the request open so the configured AbortController timeout is the
+    // only completion path.
+  });
+  t.after(() => server.close());
+  const { env } = await makeDoctorEnv(t, null);
+  const probeEnv = {
+    ...env,
+    OPENBRIDGE_LIVE_CATALOG: '0',
+    OPENBRIDGE_UPSTREAM_URL: `http://127.0.0.1:${portOf(server)}/v1`,
+    OPENBRIDGE_SYNC_TIMEOUT_MS: '25',
+  };
+  const started = Date.now();
+  const report = await runDoctor({ env: probeEnv, probe: true });
+  const elapsed = Date.now() - started;
+  const providers = providersCheck(report);
+  assert.ok(modelRequests > 0, 'probe should query the provider model endpoint');
+  assert.match(providers.detail, /probe failed for opencode/);
+  assert.ok(elapsed < 1000, `configured probe timeout should bound the check (elapsed ${elapsed}ms)`);
 });
 
 test('--list uses the redirected HOME/XDG service descriptor for live discovery', async (t) => {

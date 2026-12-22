@@ -363,7 +363,7 @@ const createVerboseLog = (verbose) => (m) => {
 
 const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
 
-async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, refresh = false, log = () => {}, warn = null, homedir = undefined, timeoutMs = undefined } = {}) {
+async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, refresh = false, log = () => {}, warn = null, homedir = undefined, timeoutMs = undefined, allowSpawn = true } = {}) {
   const disabled = env.OPENBRIDGE_LIVE_CATALOG === '0';
   const offline = env.OPENBRIDGE_OFFLINE === '1';
   const enabled = !disabled && !offline;
@@ -375,7 +375,7 @@ async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, ref
         ...(homedir ? { homedir } : {}),
         ...(timeoutMs ? { timeoutMs } : {}),
         forceRefresh: Boolean(refresh),
-        allowSpawn: !offline,
+        allowSpawn: allowSpawn && !offline,
         log,
       })
     : { ok: false, reason: disabled ? 'disabled' : 'offline', models: [], providers: [], providerById: {}, credentials: {} };
@@ -544,7 +544,7 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
   // Match --list/launch precedence: the live OpenCode service catalog is
   // authoritative for credentials and providers when it is available. Doctor
   // stays read-only (no refresh) and bounded by the catalog's own timeouts.
-  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, { env, homedir, log: () => {} });
+  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, { env, homedir, allowSpawn: false, log: () => {} });
   const liveStatus = liveCatalogStatus(liveCatalog, env);
 
   const claudeExec = findClaudeExecutable({ env });
@@ -561,24 +561,31 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
   const connected = listConnectedProviders({ discovery: install.discovery, env }).filter((p) => p.connected);
   const badCreds = connected.filter((p) => !p.viaServe && (!p.token || typeof p.token !== 'string' || !p.token.trim()));
   const syncTimeout = syncTimeoutFromEnv(env);
-  const cli = connected.length && !liveCatalog.ok ? await opencodeModelList(install, () => {}, { env }) : null;
-  // Match launch when a live/CLI catalog is available. A plain offline doctor
-  // remains local and avoids turning diagnostics into an implicit network probe;
-  // `doctor --probe` opts into the provider fetch explicitly.
-  const shouldSync = connected.length && (probe || liveCatalog.ok || Boolean(cli));
+  // A normal doctor run is read-only: use the already available live service
+  // catalog, but never spawn `opencode models` or fall back to provider fetches.
+  // `--probe` explicitly opts into provider catalog checks and their timeout.
+  const liveModels = liveCatalog.ok
+    ? (liveCatalog.models || []).filter((m) => m && m.tools !== false).map((m) => ({
+        ...m,
+        id: `${m.provider}/${m.modelId}`,
+        live: true,
+        source: 'opencode-service',
+      }))
+    : [];
+  const shouldSync = Boolean(probe && connected.length);
   const sync = shouldSync
     ? await syncAllCatalogs({
         providers: connected,
         discovery: install.discovery,
-        cliModels: cli ? cli.models : null,
         ...(syncTimeout ? { timeoutMs: syncTimeout } : {}),
       })
-    : { models: [], summary: [] };
+    : { models: liveModels, summary: [] };
   const probeSummary = probe ? sync.summary : null;
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
   const persistedModel = readClaudeUserModel({ env, homedir }) || readRememberedModel({ env, homedir })?.lastModel || null;
   let readinessError = null;
-  if (shouldSync) {
+  const readinessVerified = Boolean(probe || liveCatalog.ok);
+  if (readinessVerified) {
     try {
       const routes = resolveLaunchModels({
         flags: { model: null, haikuModel: null, provider: null },
@@ -594,12 +601,13 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
       readinessError = err;
     }
   }
+  const readinessUnverified = connected.length > 0 && !readinessVerified;
   const probeFails = probeSummary ? probeSummary.filter((s) => !s.ok) : [];
   if (authCorrupt || !connected.length) {
     const detail = authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : dbUnavailable ? `0 connected providers (opencode.db at ${install.discovery.dbPath} requires node:sqlite on Node >=22.5.0)` : '0 connected providers';
     const hint = authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`), or export OPENBRIDGE_ZEN_API_KEY.' : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline, start the live OpenCode service, or export OPENBRIDGE_ZEN_API_KEY.' : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.';
     add('providers', 'Providers & credentials', 'FAIL', `${detail}; ${liveStatus}`, hint);
-  } else if (readinessError || badCreds.length || connected.every((p) => !p.routable) || probeFails.length || dbCorrupt) {
+  } else if (readinessError || readinessUnverified || badCreds.length || connected.every((p) => !p.routable) || probeFails.length || dbCorrupt) {
     const why = readinessError
       ? `model readiness failed (${readinessError.code || 'MODEL_NOT_READY'}): ${readinessError.message}`
       : badCreds.length
@@ -608,8 +616,10 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
           ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}`
           : dbCorrupt
             ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}`
-            : 'no routable providers';
-    const hint = readinessError?.hint || (probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : 'Verify provider credentials in auth.json or env.');
+            : connected.every((p) => !p.routable)
+              ? 'no routable providers'
+              : 'model readiness not verified (live catalog unavailable)';
+    const hint = readinessError?.hint || (badCreds.length ? 'Verify provider credentials in auth.json or env.' : probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : readinessUnverified ? 'Run `openbridge doctor --probe` to verify provider model readiness.' : 'Verify provider credentials in auth.json or env.');
     add('providers', 'Providers & credentials', readinessError ? 'FAIL' : 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, hint);
   } else {
     add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}; ${liveStatus}`);

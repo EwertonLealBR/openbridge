@@ -9465,7 +9465,8 @@ test('doctor: healthy JSON/text output, secret redaction, --probe, and failure/w
   assert.ok(!jsonRes.stdout.includes('secret-zen-123') && !jsonRes.stdout.includes('secret-ant-456') && !jsonRes.stdout.includes('local-secret-999'));
   const report = JSON.parse(jsonRes.stdout);
   assert.equal(report.ok, true);
-  assert.deepEqual(report.checks.map((c) => [c.id, c.status]), [['node', 'PASS'], ['openbridge', 'PASS'], ['opencode', 'PASS'], ['claude', 'PASS'], ['providers', 'PASS'], ['state', 'PASS'], ['proxy', 'PASS']]);
+  assert.deepEqual(report.checks.map((c) => [c.id, c.status]), [['node', 'PASS'], ['openbridge', 'PASS'], ['opencode', 'PASS'], ['claude', 'PASS'], ['providers', 'WARN'], ['state', 'PASS'], ['proxy', 'PASS']]);
+  assert.match(report.checks.find((c) => c.id === 'providers').detail, /model readiness not verified/);
   assert.equal(report.env.OPENBRIDGE_ZEN_API_KEY, '[redacted]');
   const redacted = await runDoctor({ env: { ...baseEnv, OPENBRIDGE_UPSTREAM_URL: 'https://user:pass@gateway.example/v1?key=query-secret' } });
   assert.equal(redacted.env.OPENBRIDGE_UPSTREAM_URL, 'https://***:***@gateway.example/v1?key=***');
