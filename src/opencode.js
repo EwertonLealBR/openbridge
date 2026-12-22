@@ -20,7 +20,7 @@ import {
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { resolveExecutablePath, spawnSafe, spawnSyncSafe } from './spawn.js';
-import { SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent } from './serve-tool-bridge.js';
+import { SERVE_BRIDGE_AGENT, SERVE_BRIDGE_SERVER_NAME, mergeServeBridgeConfigContent, parseServeToolArguments } from './serve-tool-bridge.js';
 import { VERSION as PACKAGE_VERSION } from './version.js';
 import { extractContextTokens, extractOutputTokens, hasOverrideConflict } from './context.js';
 export { createModelContextResolver, resolveModelContextInfoFromModels } from './context-resolver.js';
@@ -3648,8 +3648,8 @@ export function anthropicPromptText(body, options = {}) {
 /**
  * Parse `<openbridge_tool_call>{"name":...,"input":...}</openbridge_tool_call>`
  * tags emitted by a serve-lane model into Anthropic-shaped tool calls. Unknown
- * or malformed calls are ignored; tags are stripped from the visible text when
- * at least one valid call was extracted.
+ * or unparseable calls are ignored; invalid arguments for a known tool throw.
+ * Tags are stripped when at least one valid call was extracted.
  */
 export function parseServeToolCalls(text, tools = []) {
   const raw = typeof text === 'string' ? text : '';
@@ -3706,12 +3706,8 @@ export function parseServeToolCalls(text, tools = []) {
     const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
     const resolvedName = resolveAllowed(name);
     if (!resolvedName) continue;
-    let input = parsed.input ?? parsed.arguments ?? parsed.parameters ?? {};
-    if (typeof input === 'string') {
-      const parsedInput = parsePayload(input);
-      input = parsedInput || {};
-    }
-    if (!input || typeof input !== 'object' || Array.isArray(input)) input = {};
+    const key = ['input', 'arguments', 'parameters'].find((field) => Object.hasOwn(parsed, field));
+    const input = parseServeToolArguments(key === undefined ? {} : parsed[key]);
     toolCalls.push({ id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name: resolvedName, input });
   }
   if (!toolCalls.length) return { text: raw.trim(), toolCalls: [] };
@@ -4537,6 +4533,7 @@ export async function serveChat({
         onProgress(event);
         return true;
       } catch (err) {
+        if (err?.code === 'INVALID_TOOL_ARGUMENTS') throw err;
         log(`[openbridge] opencode serve progress callback failed: ${err.message}`);
         return false;
       }

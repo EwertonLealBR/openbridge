@@ -746,6 +746,38 @@ test('serve lane emits a completed <openbridge_tool_call> as tool_use immediatel
   assert.equal(events.at(-1).event, 'message_stop');
 });
 
+test('serve lane reports invalid live tool arguments and cleans up without waiting for idle', async (t) => {
+  let polls = 0;
+  let deleted = false;
+  const fetchImpl = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    const method = init.method || 'GET';
+    if (path === '/api/session' && method === 'POST') return jsonResponse({ data: { id: 'ses_1' } });
+    if (method === 'DELETE') { deleted = true; return jsonResponse({}); }
+    if (path.endsWith('/message')) {
+      polls += 1;
+      return jsonResponse({ data: sseParts([{ type: 'text', text: 'Reading. <openbridge_tool_call>{"name":"Read","input":[]}</openbridge_tool_call>' }]) });
+    }
+    return jsonResponse({ data: path.endsWith('/permission') ? [] : {} });
+  };
+  const proxy = await startProxy({
+    providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'tok', compat: 'openai', integrationID: 'opencode' }]]),
+    defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
+    models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
+    ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
+    chatImpl: (args) => serveChat({ ...args, pollMs: 5, timeoutMs: 3000 }), fetchImpl,
+  });
+  t.after(() => proxy.close());
+  const res = await streamRequest(proxy.port, {
+    model: 'claude-code/opencode/iceman-free', stream: true, max_tokens: 64,
+    tools: [{ name: 'Read', input_schema: { type: 'object' } }], messages: [{ role: 'user', content: 'read' }],
+  });
+  assert.equal(polls, 1);
+  assert.equal(deleted, true);
+  assert.ok(res.events.some((event) => event.event === 'error'));
+  assert.equal(res.events.some((event) => event.data?.content_block?.type === 'tool_use'), false);
+});
+
 test('serve lane emits running output_tokens progress updates on a long turn', async (t) => {
   let polls = 0;
   let sawProgress = false;
@@ -1086,7 +1118,7 @@ test('serve tool bridge speaks MCP: initialize, tools/list and gated tools/call 
   detachB();
 });
 
-test('serve tool bridge passes the real response to a batch tools/call', async (t) => {
+test('serve tool bridge rejects batch tools/call without handing it off', async (t) => {
   const bridge = createServeToolBridge({ pendingTimeoutMs: 5000 });
   const url = await bridge.ensureStarted();
   t.after(() => bridge.close());
@@ -1096,7 +1128,6 @@ test('serve tool bridge passes the real response to a batch tools/call', async (
     onToolCall: (call) => calls.push(call),
   });
 
-  let settled = false;
   const response = mcpPost(url, [
     { jsonrpc: '2.0', id: 1, method: 'ping' },
     {
@@ -1105,20 +1136,12 @@ test('serve tool bridge passes the real response to a batch tools/call', async (
       method: 'tools/call',
       params: { name: 'Bash', arguments: { command: 'batch' }, _meta: { 'ai.opencode/sessionID': 'ses_batch' } },
     },
-  ]).then((result) => {
-    settled = true;
-    return result;
-  });
-  for (let i = 0; i < 50 && !calls.length; i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].name, 'Bash');
-  assert.deepEqual(calls[0].input, { command: 'batch' });
-  assert.equal(settled, false, 'the batch tool call remains held while Claude Code owns execution');
-
-  detach();
+  ]);
   const json = await (await response).json();
-  assert.equal(json.id, 2);
-  assert.equal(json.result.isError, true);
+  assert.equal(json.id, null);
+  assert.equal(json.error.code, -32600);
+  assert.deepEqual(calls, []);
+  detach();
 });
 
 test('serve tool bridge scopes tools/list to the requesting session', async (t) => {
@@ -1571,6 +1594,36 @@ test('parseServeToolCalls tolerates case/prefix tool names and salvages common J
   assert.equal(parsed.toolCalls[0].name, 'Bash');
   assert.deepEqual(parsed.toolCalls[0].input, { command: 'ls -la' });
   assert.equal(parsed.text, 'Checking.');
+});
+
+test('serveChat rejects invalid tagged arguments and deletes the session before a later successful turn', async () => {
+  let sequence = 0;
+  const deleted = [];
+  const fetchImpl = async (url, init = {}) => {
+    const path = new URL(url).pathname;
+    const method = init.method || 'GET';
+    if (path === '/api/session' && method === 'POST') return jsonResponse({ data: { id: `ses_${++sequence}` } });
+    if (method === 'DELETE') { deleted.push(path); return jsonResponse({}); }
+    if (path.endsWith('/message')) {
+      const input = path.includes('ses_1') ? '[]' : '{"command":"ok"}';
+      const text = `<openbridge_tool_call>${JSON.stringify({ name: 'Bash', input })}</openbridge_tool_call>`;
+      return jsonResponse({ data: [
+        { type: 'assistant', id: 'msg', time: { created: 1, completed: 2 }, content: [{ type: 'text', text }] },
+        { type: 'idle', outcome: 'succeeded', time: { created: 3 } },
+      ] });
+    }
+    return jsonResponse({ data: path.endsWith('/permission') ? [] : {} });
+  };
+  const options = {
+    server: { url: 'http://serve.test', password: 'pw' }, modelId: 'mock', fetchImpl,
+    body: { messages: [{ role: 'user', content: 'run' }], tools: [{ name: 'Bash', input_schema: { type: 'object' } }] },
+    pollMs: 5, timeoutMs: 3000,
+  };
+  await assert.rejects(serveChat(options), /arguments must be a JSON object/i);
+  assert.deepEqual(deleted, ['/api/session/ses_1']);
+  const answer = await serveChat(options);
+  assert.deepEqual(answer.toolCalls[0].input, { command: 'ok' });
+  assert.deepEqual(deleted, ['/api/session/ses_1', '/api/session/ses_2']);
 });
 
 test('serveChat progress ignores bridge MCP tool parts but keeps real internal tool steps', async () => {

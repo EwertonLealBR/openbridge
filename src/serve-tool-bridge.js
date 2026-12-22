@@ -21,6 +21,7 @@ export const SERVE_BRIDGE_AGENT = 'openbridge';
 export const DEFAULT_PENDING_TIMEOUT_MS = 120000;
 export const MAX_RPC_BODY_BYTES = 8 * 1024 * 1024;
 export const MAX_PENDING_CALLS = 64;
+const SUPPORTED_PROTOCOL_VERSION = '2025-11-25';
 
 /** Convert Anthropic client tools into MCP tool definitions. */
 export function serveBridgeTools(tools) {
@@ -84,6 +85,17 @@ export function serveBridgeOpencodeConfig(bridgeUrl) {
 }
 
 const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+export function parseServeToolArguments(value) {
+  let input = value;
+  if (typeof input === 'string') {
+    try { input = JSON.parse(input); } catch { input = null; }
+  }
+  if (!isPlainObject(input)) {
+    throw Object.assign(new TypeError('Tool arguments must be a JSON object'), { code: 'INVALID_TOOL_ARGUMENTS' });
+  }
+  return input;
+}
 
 /** Deep-merge two plain objects (arrays and scalars in `extra` win). */
 function mergeConfig(base, extra) {
@@ -206,7 +218,13 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
       });
       return;
     }
-    const input = isPlainObject(params.arguments) ? params.arguments : {};
+    let input;
+    try {
+      input = parseServeToolArguments(Object.hasOwn(params, 'arguments') ? params.arguments : {});
+    } catch {
+      respondResult(res, id, { content: [{ type: 'text', text: 'OpenBridge: tool arguments must be a JSON object.' }], isError: true });
+      return;
+    }
     const call = { id: `toolu_${randomUUID().replace(/-/g, '').slice(0, 24)}`, name: tool.name, input };
     // A client can reuse a JSON-RPC id across simultaneous HTTP requests.
     const pendingKey = res;
@@ -246,9 +264,8 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
     }
     const method = msg.method;
     if (method === 'initialize') {
-      const requested = typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : '';
       respondResult(res, msg.id, {
-        protocolVersion: requested || '2025-11-25',
+        protocolVersion: SUPPORTED_PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: SERVE_BRIDGE_SERVER_NAME, version: VERSION },
       });
@@ -341,11 +358,7 @@ export function createServeToolBridge({ log = () => {}, host = '127.0.0.1', pend
             parsed = null;
           }
           if (Array.isArray(parsed)) {
-            let lastId = null;
-            for (const item of parsed) lastId = isPlainObject(item) && 'id' in item ? item.id : lastId;
-            const target = parsed.at(-1);
-            if (isPlainObject(target)) handleRpc(target, res);
-            else respondError(res, lastId, -32600, 'Invalid Request');
+            respondError(res, null, -32600, 'Batch requests are not supported');
             return;
           }
           if (!isPlainObject(parsed)) {
