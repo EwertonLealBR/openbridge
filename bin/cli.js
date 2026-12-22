@@ -49,6 +49,7 @@ import {
   stripUtf8Bom,
   syncAllCatalogs,
   syncProviderCatalog,
+  terminateOwnedOpencodeChildren,
 } from '../src/opencode.js';
 import { createModelContextResolver } from '../src/context-resolver.js';
 import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, tabIdForToken } from '../src/context.js';
@@ -537,12 +538,11 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
   const dbCorrupt = install.discovery.dbAuthStatus === 'parse-error';
   add('node', 'Node.js', nodeMajor < 20 ? 'FAIL' : dbUnavailable ? 'WARN' : 'PASS', `${process.version} (${process.platform}/${process.arch})${dbUnavailable ? '; node:sqlite unavailable for opencode.db' : ''}`, nodeMajor < 20 ? `Upgrade Node.js to >=20.0.0 (current: ${process.version}).` : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline (or use auth.json / env vars / live OpenCode service).' : null);
   add('openbridge', 'OpenBridge', 'PASS', `v${VERSION} (${dirname(dirname(fileURLToPath(import.meta.url)))})`);
-  const ocVer = install.binary ? detectOpencodeCliVersion({ binary: install.binary, env }) : null;
   const urlOverrides = ['OPENCODE_GO_BASE_URL', 'OPENBRIDGE_UPSTREAM_URL'].filter((k) => env[k]?.trim());
   const ocNote = urlOverrides.length ? `; overrides: ${urlOverrides.join(', ')}` : '';
   if (!install.installed) add('opencode', 'OpenCode', 'FAIL', install.dirsFound ? 'not installed (stale/empty config dirs found)' : 'not found', 'Install OpenCode (https://opencode.ai/docs) and run `opencode auth login`.');
   else if (!install.binary) add('opencode', 'OpenCode', 'WARN', `config found without binary on PATH${ocNote}`, 'Install `opencode` on PATH so serve-backed providers work.');
-  else add('opencode', 'OpenCode', 'PASS', `${install.binary}${ocVer ? ` (${ocVer})` : ''}${ocNote}`);
+  else add('opencode', 'OpenCode', 'PASS', `${install.binary}${ocNote}`);
 
   // Match --list/launch precedence: the live OpenCode service catalog is
   // authoritative for credentials and providers when it is available. Doctor
@@ -551,10 +551,9 @@ export async function runDoctor({ env = process.env, homedir = resolveHomedir(en
   const liveStatus = liveCatalogStatus(liveCatalog, env);
 
   const claudeExec = findClaudeExecutable({ env });
-  const claudeVer = claudeExec ? detectClaudeVersion({ execPath: claudeExec, env }) : null;
   const redactedEnv = Object.fromEntries(DOCTOR_ENV_KEYS.filter((k) => env[k] && String(env[k]).trim()).map((k) => [k, redactEnvValue(k, String(env[k]).trim())]));
   const envNote = Object.keys(redactedEnv).length ? `; env: ${Object.keys(redactedEnv).join(', ')}` : '';
-  if (claudeExec) add('claude', 'Claude CLI', 'PASS', `${claudeExec}${claudeVer ? ` (${claudeVer})` : ''}${envNote}`);
+  if (claudeExec) add('claude', 'Claude CLI', 'PASS', `${claudeExec}${envNote}`);
   else add('claude', 'Claude CLI', 'FAIL', `not found${envNote}`, 'Install Claude Code (`npm install -g @anthropic-ai/claude-code`) or set CLAUDE_PATH.');
 
   let authCorrupt = false;
@@ -1432,6 +1431,7 @@ function invokedAsEntry() {
 }
 
 export function handleEntrypointError(err, cleanup = null) {
+  terminateOwnedOpencodeChildren();
   // The top-level catch is the last chance to restore the terminal after an
   // unexpected startup error, so run the active preflight cleanup first.
   try {

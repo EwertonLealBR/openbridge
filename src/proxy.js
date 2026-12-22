@@ -4835,7 +4835,6 @@ export function startProxy(opts) {
         pending.then((late) => closeServerQuietly(late), () => {}),
         new Promise((resolve) => {
           timer = setTimeout(resolve, waitMs);
-          if (typeof timer.unref === 'function') timer.unref();
         }),
       ]);
       clearTimeout(timer);
