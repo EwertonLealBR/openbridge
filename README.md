@@ -313,8 +313,9 @@ Code, use `openbridge claude --help` or `openbridge -- --help`.
 
 ### Diagnostics
 
-`openbridge doctor [--json] [--probe]` runs without launching Claude Code or
-mutating the repository. It checks Node.js, OpenBridge, the OpenCode binary and
+`openbridge doctor [--json] [--probe]` does not launch child processes or
+mutate the repository. It can query an already running OpenCode service and
+checks Node.js, OpenBridge, the OpenCode binary and
 config, Claude CLI, connected credentials/providers, state/cache health, and
 local loopback bindability. Credentials and environment values are redacted in
 both text and JSON output. Exit status is non-zero only when a `FAIL` check is

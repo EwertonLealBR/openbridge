@@ -598,42 +598,54 @@ function launchClaude({ execPath, args, env, platform = process.platform, spawnI
 export function runClaude({ execPath, args, env, proxyClose, logger = () => {}, platform = process.platform, spawnImpl = null } = {}) {
   return new Promise((resolve) => {
     let child;
-    try {
-      child = launchClaude({ execPath, args, env, platform, spawnImpl });
-    } catch (err) {
-      logger(`failed to spawn claude: ${err.message}`);
-      resolve(127);
-      return;
-    }
-
+    let escalation = null;
     let settled = false;
+    const forwardSigint = () => forward('SIGINT');
+    const forwardTerm = () => forward('SIGTERM');
+    const forwardHup = () => forward('SIGHUP');
     const finish = (code) => {
       if (settled) return;
       settled = true;
+      if (escalation) clearTimeout(escalation);
       process.removeListener('SIGINT', forwardSigint);
       process.removeListener('SIGTERM', forwardTerm);
       process.removeListener('SIGHUP', forwardHup);
       const done = () => resolve(typeof code === 'number' ? code : 1);
-      if (proxyClose) proxyClose().then(done, done);
-      else done();
+      try {
+        if (proxyClose) Promise.resolve(proxyClose()).then(done, done);
+        else done();
+      } catch { done(); }
     };
+    try {
+      child = launchClaude({ execPath, args, env, platform, spawnImpl });
+    } catch (err) {
+      logger(`failed to spawn claude: ${err.message}`);
+      finish(127);
+      return;
+    }
 
     const forward = (sig) => {
-      try {
-        if (!child || child.killed || child.exitCode !== null) return;
-        if (platform === 'win32') {
-          // Ctrl+C already reaches the shared console group; for TERM/HUP kill
-          // the whole tree (the cmd shim would otherwise survive).
+      if (!child || child.exitCode != null || child.signalCode != null) return;
+      if (platform === 'win32') {
+        // The cmd shim can otherwise survive the child it launched.
+        const fallback = () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+        try {
           const killer = spawnSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }, { platform, env });
-          killer?.on?.('error', () => {});
-        } else {
-          child.kill(sig);
+          killer?.on?.('error', fallback);
+          killer?.on?.('exit', (code) => { if (code) fallback(); });
+        } catch { fallback(); }
+      } else {
+        try { child.kill(sig); } catch { /* try the escalation below */ }
+        if (!escalation) {
+          escalation = setTimeout(() => {
+            if (child.exitCode == null && child.signalCode == null) {
+              try { child.kill('SIGKILL'); } catch { /* already gone */ }
+            }
+          }, 1500);
+          if (escalation.unref) escalation.unref();
         }
-      } catch { /* best effort */ }
+      }
     };
-    const forwardSigint = () => forward('SIGINT');
-    const forwardTerm = () => forward('SIGTERM');
-    const forwardHup = () => forward('SIGHUP');
     process.on('SIGINT', forwardSigint);
     process.on('SIGTERM', forwardTerm);
     process.on('SIGHUP', forwardHup);

@@ -5,6 +5,7 @@
 // { homedir, env, platform } so tests can point discovery at mock files.
 
 import { randomUUID } from 'node:crypto';
+import { ChildProcess } from 'node:child_process';
 import { withFileLockAsync, withFileLockSync } from './file-lock.js';
 import { createRequire } from 'node:module';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -27,6 +28,67 @@ export { createModelContextResolver, resolveModelContextInfoFromModels } from '.
 
 export const VERSION = PACKAGE_VERSION;
 export { spawnSafe, spawnSyncSafe } from './spawn.js';
+
+// Only processes started here are owned; remove the hooks as soon as they exit.
+const ownedOpencodeChildren = new Set();
+const ownedSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const ownedSignalHandlers = new Map();
+
+export function terminateOwnedOpencodeChildren() {
+  for (const entry of ownedOpencodeChildren) {
+    const { child, platform } = entry;
+    if (entry.terminated || child.exitCode != null || child.signalCode != null) continue;
+    try {
+      if (platform === 'win32') {
+        const result = spawnSyncSafe('taskkill', ['/pid', String(child.pid), '/T', '/F'],
+          { stdio: 'ignore', windowsHide: true, timeout: 2000 }, { platform });
+        if (result.status !== 0) child.kill('SIGKILL');
+      } else {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      }
+      entry.terminated = true;
+    } catch {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    }
+  }
+}
+
+function removeOwnedChildHooks() {
+  process.removeListener('exit', terminateOwnedOpencodeChildren);
+  process.removeListener('uncaughtExceptionMonitor', terminateOwnedOpencodeChildren);
+  for (const [signal, handler] of ownedSignalHandlers) process.removeListener(signal, handler);
+  ownedSignalHandlers.clear();
+}
+
+function trackOwnedOpencodeChild(child, platform) {
+  if (!(child instanceof ChildProcess) || !child.pid) return;
+  const entry = { child, platform, terminated: false };
+  if (ownedOpencodeChildren.size === 0) {
+    process.on('exit', terminateOwnedOpencodeChildren);
+    process.on('uncaughtExceptionMonitor', terminateOwnedOpencodeChildren);
+    for (const signal of ownedSignals) {
+      const handler = () => {
+        const handledElsewhere = process.listeners(signal).some((listener) => listener !== handler);
+        terminateOwnedOpencodeChildren();
+        if (!handledElsewhere) {
+          process.removeListener(signal, handler);
+          try { process.kill(process.pid, signal); } catch { process.exit(1); }
+        }
+      };
+      ownedSignalHandlers.set(signal, handler);
+      process.prependListener(signal, handler);
+    }
+  }
+  ownedOpencodeChildren.add(entry);
+  const release = () => {
+    ownedOpencodeChildren.delete(entry);
+    child.removeListener('exit', release);
+    child.removeListener('close', release);
+    if (ownedOpencodeChildren.size === 0) removeOwnedChildHooks();
+  };
+  child.once('exit', release);
+  child.once('close', release);
+}
 
 export const ZEN_BASE_URL = 'https://opencode.ai/inference/openai/v1';
 
@@ -1822,7 +1884,7 @@ export async function fetchOpencodeServiceCatalog({
       const bin = binary || (discovery && discovery.binary) || findOpenCodeBinary({ env, platform });
       if (bin) {
         try {
-          spawned = await startOpencodeServer({ binary: bin, env, platform, spawnImpl, timeoutMs: 15000, log: () => {} });
+          spawned = await startOpencodeServer({ binary: bin, env, platform, spawnImpl, timeoutMs, log: () => {} });
           if (spawned && spawned.url) {
             const info = await serviceApiFetch(spawned.url, spawned.password, '/api/info', { fetchImpl, timeoutMs });
             if (info.ok && info.json && typeof info.json === 'object') {
@@ -2388,6 +2450,7 @@ export async function runOpencodeModels({
         resolve({ ok: false, code: null, stdout: '', stderr: '', error: err.message });
         return;
       }
+      trackOwnedOpencodeChild(child, platform);
       let stdout = '';
       let stderr = '';
       let settled = false;
@@ -2408,7 +2471,11 @@ export async function runOpencodeModels({
       child.stderr?.on('data', (d) => {
         stderr += d.toString();
       });
-      child.on('error', (err) => done({ ok: false, code: null, stdout, stderr, error: err.message }));
+      child.on('error', (err) => {
+        if (settled) return;
+        killProcessTree(child, platform);
+        done({ ok: false, code: null, stdout, stderr, error: err.message });
+      });
       child.on('close', (code) => done({ ok: code === 0, code, stdout, stderr }));
     });
 
@@ -3000,6 +3067,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
       reject(new OpenBridgeError(`Could not start \`opencode serve\`: ${err.message}`, { code: 'SERVER_SPAWN_FAILED' }));
       return;
     }
+    trackOwnedOpencodeChild(child, platform);
 
     let buffer = '';
     let settled = false;
@@ -3102,6 +3170,7 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     child.stdout?.on('data', onStdout);
     child.stderr?.on('data', onStderr);
     child.on('error', (err) => {
+      server.close();
       if (!settled) {
         fail(new OpenBridgeError(`opencode serve failed: ${err.message}`, { code: 'SERVER_SPAWN_FAILED' }));
         return;
@@ -3117,13 +3186,13 @@ export function startOpencodeServer({ binary, env = process.env, platform = proc
     });
 
     timer = setTimeout(() => {
-      killProcessTree(child, platform);
+      server.close();
       fail(new OpenBridgeError(`opencode serve did not report a URL within ${timeoutMs}ms`, { code: 'SERVER_TIMEOUT' }));
     }, timeoutMs);
     if (timer.unref) timer.unref();
     if (signal) {
       onAbort = () => {
-        killProcessTree(child, platform);
+        server.close();
         fail(new OpenBridgeError('opencode serve startup aborted', { code: 'SERVER_ABORTED' }));
       };
       if (signal.aborted) {
