@@ -225,7 +225,7 @@ test('live service /api/model cost array drives free classification and freeMode
   await mkdir(join(home, '.local', 'state', 'opencode'), { recursive: true });
   await writeFile(
     join(home, '.local', 'state', 'opencode', 'service.json'),
-    JSON.stringify({ url: 'http://service.test', password: 'pw' }),
+    JSON.stringify({ url: 'http://127.0.0.1:4096', password: 'pw' }),
   );
   const json = (payload) =>
     new Response(JSON.stringify(payload), { status: 200, headers: { 'content-type': 'application/json' } });

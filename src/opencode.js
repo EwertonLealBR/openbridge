@@ -1534,6 +1534,32 @@ export function providerConnection({ pid, discovery, env = process.env }) {
 export const LIVE_CATALOG_TTL_MS = 5 * 60 * 1000;
 let liveCatalogCache = null;
 
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function parseLoopbackServiceUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return { ok: false, reason: 'invalid' };
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'invalid' };
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return { ok: false, reason: 'invalid' };
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  const isIpv4Loopback = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(hostname);
+  const isLoopback = hostname === 'localhost' || hostname === '[::1]' || hostname === '::1' || isIpv4Loopback;
+  if (!isLoopback) {
+    return { ok: false, reason: 'untrusted-origin' };
+  }
+  const path = parsed.pathname.replace(/\/+$/, '');
+  return { ok: true, url: `${parsed.origin}${path}` };
+}
+
 async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, timeoutMs = 2500 } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -1542,7 +1568,7 @@ async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, 
     if (password) {
       headers.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString('base64')}`;
     }
-    const res = await fetchImpl(`${baseUrl}${apiPath}`, { method: 'GET', headers, signal: ctrl.signal });
+    const res = await fetchImpl(`${baseUrl}${apiPath}`, { method: 'GET', headers, redirect: 'error', signal: ctrl.signal });
     const text = await res.text().catch(() => '');
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { json = null; }
@@ -1556,6 +1582,8 @@ async function serviceApiFetch(baseUrl, password, apiPath, { fetchImpl = fetch, 
 
 /**
  * Read the running OpenCode service descriptor and verify it via `/api/info`.
+ * Only loopback descriptor URLs are accepted so remote or tampered
+ * `service.json` files cannot inject catalog entries or credentials.
  * The service password is never logged or included in diagnostics.
  */
 export async function readOpencodeServiceInfo({
@@ -1570,14 +1598,19 @@ export async function readOpencodeServiceInfo({
   for (const servicePath of paths) {
     if (!servicePath || !existsSync(servicePath)) continue;
     const raw = readJsonFile(servicePath);
-    if (!raw || typeof raw !== 'object' || typeof raw.url !== 'string' || !/^https?:\/\//i.test(raw.url)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       lastFailure = { ok: false, reason: 'invalid', servicePath };
       continue;
     }
-    const url = raw.url.replace(/\/+$/, '');
+    const checked = parseLoopbackServiceUrl(raw.url);
+    if (!checked.ok) {
+      lastFailure = { ok: false, reason: checked.reason, servicePath };
+      continue;
+    }
+    const url = checked.url;
     const password = typeof raw.password === 'string' ? raw.password : '';
     const info = await serviceApiFetch(url, password, '/api/info', { fetchImpl, timeoutMs });
-    if (!info.ok || !info.json || typeof info.json !== 'object') {
+    if (!info.ok || !info.json || typeof info.json !== 'object' || Array.isArray(info.json)) {
       lastFailure = { ok: false, reason: 'unreachable', servicePath, status: info.status };
       continue;
     }
@@ -1602,31 +1635,39 @@ export function isDirectlyCallableProtocol(protocol) {
   return protocol === 'openai-chat' || protocol === 'anthropic-messages';
 }
 
-function unwrapServiceList(json) {
+function unwrapServiceList(json, { strictKeys = null, allowObjectValues = true } = {}) {
   if (Array.isArray(json)) return json;
-  if (json && Array.isArray(json.data)) return json.data;
-  if (json && Array.isArray(json.models)) return json.models;
-  if (json && Array.isArray(json.providers)) return json.providers;
-  if (json && Array.isArray(json.credentials)) return json.credentials;
-  if (json && typeof json === 'object') return Object.values(json);
-  return [];
+  if (!json || typeof json !== 'object') return [];
+  const keys = strictKeys || ['data', 'models', 'providers', 'credentials'];
+  for (const key of keys) {
+    if (Object.hasOwn(json, key)) return Array.isArray(json[key]) ? json[key] : [];
+  }
+  if (Object.hasOwn(json, 'error')) return [];
+  return allowObjectValues ? Object.values(json) : [];
 }
 
 function parseServiceValue(value) {
   if (typeof value === 'string') {
-    try { return JSON.parse(value); } catch { return null; }
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
   }
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
 function normalizeServiceCredentials(json) {
   const out = {};
-  for (const entry of unwrapServiceList(json)) {
-    if (!entry || typeof entry !== 'object' || entry.active === false) continue;
-    const pid = entry.integrationID || entry.providerID || entry.id;
-    if (!pid || out[pid]) continue;
+  for (const entry of unwrapServiceList(json, { strictKeys: ['data', 'credentials'], allowObjectValues: false })) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry.active === false) continue;
+    const rawPid = entry.integrationID || entry.providerID || entry.id;
+    const pid = typeof rawPid === 'string' ? rawPid.trim() : '';
+    if (!pid || UNSAFE_OBJECT_KEYS.has(pid) || Object.hasOwn(out, pid)) continue;
     const value = parseServiceValue(entry.value);
-    if (value) out[pid] = value;
+    if (!value || !findSecretDeep(value)) continue;
+    out[pid] = value;
   }
   return out;
 }
