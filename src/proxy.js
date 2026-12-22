@@ -4126,10 +4126,14 @@ async function handleMessages(req, res, opts, log) {
   let failedOver = false;
   let failoverReason = null;
   let successfulRoutePersisted = false;
+  let routePersistAttempted = false;
   const persistSuccessfulRoute = async () => {
     const heal = !oneOffPinBypass && (failedOver || (storedSessionModel && !storedUsable && !opts.lockModel));
     const selection = pendingSessionSelection && !opts.lockModel;
-    if (successfulRoutePersisted || !sessionId || (!heal && !selection)) return;
+    if (successfulRoutePersisted || routePersistAttempted || !sessionId || (!heal && !selection)) return;
+    // beforeResponse and the post-outcome call both target the same turn;
+    // run the explicit two-attempt policy once per turn.
+    routePersistAttempted = true;
     // Only a confirmed save counts as persisted; one retry covers a transient
     // write failure within this turn. A revision/model conflict also returns
     // false and simply leaves the newer stored pin untouched.
