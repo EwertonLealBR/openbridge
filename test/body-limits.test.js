@@ -88,6 +88,28 @@ const jsonError = (res) => {
   return parsed.error;
 };
 
+for (const path of ['/v1/messages', '/v1/messages/count_tokens']) {
+  test(`${path}: a stalled upload gets a complete 408 before the socket closes`, async (t) => {
+    const { proxy, upstream } = await startTestProxy(t, { recordStats: false, stateEnv: { OPENBRIDGE_BODY_IDLE_TIMEOUT_MS: '50' } });
+    const res = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port: proxy.port, path, method: 'POST',
+        headers: { 'content-type': 'application/json' },
+      }, resolve);
+      req.on('error', reject);
+      req.setTimeout(2000, () => req.destroy(new Error('no upload deadline')));
+      req.write('{"messages":'); // no end: wait for the proxy to close first
+    });
+    let text = '';
+    for await (const chunk of res) text += chunk;
+    assert.equal(res.statusCode, 408);
+    assert.equal(res.headers.connection, 'close');
+    assert.equal(JSON.parse(text).error.type, 'invalid_request_error');
+    assert.equal(upstream.calls, 0);
+    assert.equal((await request(proxy.port, { path, body: messageBody() })).status, 200);
+  });
+}
+
 test('oversized Content-Length is rejected with a delivered 413 and no upstream call', async (t) => {
   const { proxy, upstream } = await startTestProxy(t, { maxBodyBytes: 64 });
   const body = JSON.stringify(messageBody({ messages: [{ role: 'user', content: 'x'.repeat(256) }] }));

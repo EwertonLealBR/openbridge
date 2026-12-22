@@ -164,6 +164,14 @@ For each request the proxy decides between:
    and `x-stainless-*` headers and default `anthropic-version: 2023-06-01` for
    both `x-api-key` and bearer auth when the client omits it; client-supplied
    values win. Stream truncation retries once through `opencode serve`.
+   Direct requests use `OPENBRIDGE_UPSTREAM_TIMEOUT_MS` until successful SSE
+   headers arrive, then `OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS` between chunks
+   (including heartbeats). Non-stream requests keep the absolute deadline.
+   Neither timer changes the serve lane. Before routing, messages and token
+   counting enforce `OPENBRIDGE_BODY_IDLE_TIMEOUT_MS` between upload chunks;
+   the proxy flushes a 408 before closing a stalled connection. These three
+   settings accept integer milliseconds from 1 to 2147483647; invalid values
+   fall back to the defaults listed in the README.
 
 ### MCP tool bridge for opencode serve
 

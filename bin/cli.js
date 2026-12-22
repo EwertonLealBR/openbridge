@@ -164,6 +164,9 @@ ENVIRONMENT
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
   OPENBRIDGE_COLOR_DEPTH=4|8|24              force ANSI color depth (16/256/truecolor aliases; NO_COLOR wins)
   OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
+  OPENBRIDGE_BODY_IDLE_TIMEOUT_MS=30000     request body idle timeout (HTTP 408)
+  OPENBRIDGE_UPSTREAM_TIMEOUT_MS=900000     direct response headers or entire non-streaming response
+  OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS=900000  direct SSE idle timeout, refreshed by upstream bytes
   OPENBRIDGE_OFFLINE=1                        skip live OpenCode service catalog (offline status; no live-service fetch/spawn)
   OPENBRIDGE_LIVE_CATALOG=0                   skip the live OpenCode service catalog (offline fallback)
   OPENBRIDGE_REFRESH=1                        request opencode models --refresh in offline/fallback catalog sync

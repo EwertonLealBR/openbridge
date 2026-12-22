@@ -438,6 +438,9 @@ More detail, including the session state machine and truncation recovery:
 | `OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS` | No-progress inactivity cap before the first `opencode serve` output in ms (default 300000 = 5 minutes; clamped 100–3600000 and bounded by the outer timeout) |
 | `OPENBRIDGE_SERVE_STALL_TIMEOUT_MS` | Post-progress inactivity cap for an `opencode serve` run in ms (default 180000 = 3 minutes; clamped and bounded by the outer timeout); a stalled run returns `SERVE_STALLED` instead of hanging |
 | `OPENBRIDGE_MAX_BODY_BYTES` | Maximum request body size in bytes (default 33554432 = 32 MB); larger requests get an HTTP 413 |
+| `OPENBRIDGE_BODY_IDLE_TIMEOUT_MS` | Maximum wait for the first or next request body bytes on messages and token counting (default 30000 ms); a stall returns HTTP 408 and closes the connection |
+| `OPENBRIDGE_UPSTREAM_TIMEOUT_MS` | Direct provider deadline through response headers, or through the entire response for non-streaming calls (default 900000 ms) |
+| `OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS` | Maximum gap before the first or next direct SSE bytes, including heartbeats (default 900000 ms); active streams have no total duration limit |
 | `OPENBRIDGE_CONTEXT_RESERVE_TOKENS` | Pre-flight context overflow guard reserve in tokens (default relative to the model window: 5% clamped to 512–33000; use `0` to disable the reserve) |
 | `OPENBRIDGE_CONTEXT_GUARD=0` | Disable the pre-flight context overflow guard entirely (default enabled; known limits are blocked at the effective budget `limit - reserve`, which is reported in the error) |
 | `OPENBRIDGE_CONTEXT_OWN_WINDOW=1` | Use the launch model's own live context window for unpinned launches instead of the provider usable-floor heuristic; per-model switching warnings still apply. When the safe default is narrower than the model's own window, startup prints a tip with `openbridge -m <provider>/<model> claude` and this opt-in |

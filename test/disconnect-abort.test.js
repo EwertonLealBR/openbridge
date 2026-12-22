@@ -99,6 +99,128 @@ const nativeSse =
   'event: message_stop\n' +
   'data: {"type":"message_stop"}\n\n';
 
+// Advance only the upstream deadlines. HTTP, test watchdogs and socket timers stay real.
+function deadlineClock(t) {
+  const timers = new Set();
+  let now = 0;
+  const schedule = setTimeout;
+  const clear = clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (![900000, 1234, 5678].includes(ms)) return schedule(fn, ms, ...args);
+    const timer = { fn, refresh() { this.at = now + ms; } };
+    timer.refresh();
+    timers.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (timer) => {
+    if (!timers.delete(timer)) clear(timer);
+  });
+  return (ms) => {
+    now += ms;
+    for (const timer of timers) {
+      if (timer.at > now) continue;
+      timers.delete(timer);
+      timer.fn();
+    }
+  };
+}
+
+for (const label of ['native', 'translated', 'translated background']) {
+  const native = label === 'native';
+  const modelId = native ? 'claude-sonnet-4-5' : 'glm-5.3';
+  const tools = label === 'translated' ? [{ name: 'read', input_schema: { type: 'object' } }] : [];
+  const body = messageBody(`claude-code/p1/${modelId}`, { stream: true, tools });
+  async function streamFixture(t, opts) {
+    const tick = deadlineClock(t);
+    const started = deferred();
+    let source, signal, cancellations = 0;
+    const proxy = await startProxy({
+      recordStats: false,
+      providers: new Map([['p1', { baseUrl: 'http://direct.test', token: 'tok', compat: native ? 'anthropic' : 'openai' }]]),
+      defaultRoute: { provider: 'p1', modelId },
+      models: [{ id: `p1/${modelId}`, provider: 'p1', modelId }],
+      fetchImpl: async (url, init) => {
+        signal = init.signal;
+        const stream = new ReadableStream({
+          start(controller) { source = controller; },
+          cancel() { cancellations++; },
+        });
+        started.resolve();
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      },
+      ...opts,
+    });
+    const result = request(proxy.port, { body });
+    result.catch(() => {}); // a failed assertion may close the proxy before awaiting the response
+    t.after(async () => {
+      if (!cancellations && source?.desiredSize !== 0) source.close();
+      await proxy.close();
+    });
+    await started.promise;
+    await new Promise(setImmediate);
+    return { tick, source, signal, result, cancellations: () => cancellations };
+  }
+
+  test(`${label}: active SSE survives 15 minutes and clears its deadline on completion`, async (t) => {
+    const { tick, signal, source, result } = await streamFixture(t);
+    tick(600000);
+    source.enqueue(Buffer.from(': heartbeat\n\n'));
+    await new Promise(setImmediate);
+    tick(600000);
+    assert.equal(signal.aborted, false);
+    source.enqueue(Buffer.from(native ? nativeSse : openaiSse(modelId, 'ok')));
+    source.close();
+    assert.match((await result).raw, /message_stop/);
+    tick(900001);
+    assert.equal(signal.aborted, false);
+  });
+
+  test(`${label}: headers switch to the configured SSE idle deadline and cancel a stalled reader once`, async (t) => {
+    const { tick, signal, source, result, cancellations } = await streamFixture(t, {
+      upstreamTimeoutMs: 1234, stateEnv: { OPENBRIDGE_STREAM_IDLE_TIMEOUT_MS: '5678' },
+    });
+    tick(5000);
+    assert.equal(signal.aborted, false);
+    source.enqueue(Buffer.from(': heartbeat\n\n'));
+    await new Promise(setImmediate);
+    tick(5677);
+    assert.equal(signal.aborted, false);
+    tick(1);
+    assert.equal(signal.aborted, true);
+    const response = await result;
+    assert.equal(response.status, label === 'translated background' ? 504 : 200);
+    assert.doesNotMatch(response.raw, /message_stop/);
+    assert.equal(cancellations(), 1);
+  });
+}
+
+test('non-streaming response bytes do not extend the absolute upstream deadline', async (t) => {
+  const tick = deadlineClock(t);
+  const started = deferred();
+  let signal, source;
+  const proxy = await startProxy({
+    baseUrl: 'http://direct.test', token: 'tok', model: 'glm-5.3', recordStats: false,
+    stateEnv: { OPENBRIDGE_UPSTREAM_TIMEOUT_MS: '1234' },
+    fetchImpl: async (url, init) => {
+      signal = init.signal;
+      const stream = new ReadableStream({ start(controller) { source = controller; } });
+      signal.addEventListener('abort', () => source.error(signal.reason), { once: true });
+      started.resolve();
+      return new Response(stream, { headers: { 'content-type': 'application/json' } });
+    },
+  });
+  t.after(() => proxy.close());
+  const result = request(proxy.port, { body: messageBody('glm-5.3') });
+  await started.promise;
+  tick(1233);
+  source.enqueue(Buffer.from('{'));
+  await new Promise(setImmediate);
+  assert.equal(signal.aborted, false);
+  tick(1);
+  assert.equal(signal.aborted, true);
+  assert.equal((await result).status, 502);
+});
+
 test('native /v1/messages: downstream disconnect aborts the upstream fetch', async (t) => {
   let captured = null;
   const started = deferred();
