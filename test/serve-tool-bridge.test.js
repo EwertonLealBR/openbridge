@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
+import { parseServeToolCalls } from '../src/opencode.js';
 
 import {
   DEFAULT_PENDING_TIMEOUT_MS,
@@ -46,6 +47,64 @@ const post = (url, body) =>
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body,
   });
+
+test('serve tool bridge negotiates only its supported protocol', async (t) => {
+  const bridge = createServeToolBridge();
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const rpc = (value) => post(url, JSON.stringify(value));
+  for (const version of ['2025-11-25', '2099-01-01']) {
+    const response = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: version } });
+    assert.equal((await response.json()).result.protocolVersion, '2025-11-25');
+  }
+});
+
+test('serve tool bridge rejects batches without dispatch', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 100 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  bridge.registerSession('s', { tools: [{ name: 'Bash' }], onToolCall: (call) => calls.push(call) });
+  const rpc = (value) => post(url, JSON.stringify(value));
+  for (const batch of [[], [{ jsonrpc: '2.0', id: 1, method: 'ping' }, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'Bash', arguments: {}, _meta: { 'ai.opencode/sessionID': 's' } } }]]) {
+    const response = await rpc(batch);
+    assert.equal((await response.json()).error.code, -32600);
+  }
+  assert.deepEqual(calls, []);
+  const after = await rpc({ jsonrpc: '2.0', id: 3, method: 'ping' });
+  assert.deepEqual((await after.json()).result, {});
+});
+
+test('serve tool bridge rejects invalid arguments without dispatch and accepts JSON objects', async (t) => {
+  const bridge = createServeToolBridge({ pendingTimeoutMs: 100 });
+  const url = await bridge.ensureStarted();
+  t.after(() => bridge.close());
+  const calls = [];
+  let resolveCall;
+  const delivered = new Promise((resolve) => { resolveCall = resolve; });
+  const detach = bridge.registerSession('s', { tools: [{ name: 'Bash' }], onToolCall: (call) => { calls.push(call); resolveCall(); } });
+  const rpc = (args) => post(url, JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'Bash', arguments: args, _meta: { 'ai.opencode/sessionID': 's' } } }));
+  for (const args of [null, [], 12, '{bad', '[1]']) {
+    const response = await rpc(args);
+    assert.equal((await response.json()).result.isError, true);
+    assert.deepEqual(calls, []);
+  }
+  assert.deepEqual(calls, []);
+  const pending = rpc('{"command":"ok"}');
+  await delivered;
+  assert.deepEqual(calls[0].input, { command: 'ok' });
+  detach();
+  assert.equal((await (await pending).json()).result.isError, true);
+});
+
+test('serve tool tags reject invalid arguments and accept JSON objects', () => {
+  for (const args of [null, [], 12, '{bad', '[1]']) {
+    const tag = `<openbridge_tool_call>${JSON.stringify({ name: 'Bash', input: args })}</openbridge_tool_call>`;
+    assert.throws(() => parseServeToolCalls(tag, ['Bash']), /argument/i);
+  }
+  const tag = '<openbridge_tool_call>{"name":"Bash","input":"{\\"command\\":\\"ok\\"}"}</openbridge_tool_call>';
+  assert.deepEqual(parseServeToolCalls(tag, ['Bash']).toolCalls[0].input, { command: 'ok' });
+});
 
 test('serve tool bridge: initialize reports the package version as the server version', async (t) => {
   const bridge = createServeToolBridge();

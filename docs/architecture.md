@@ -167,6 +167,12 @@ For each request the proxy decides between:
 
 ### MCP tool bridge for opencode serve
 
+The bridge supports protocol version `2025-11-25` and returns it during
+initialization when the client requests another version. JSON-RPC batches are
+rejected before any item is dispatched. Tool arguments must be JSON objects
+(or JSON strings encoding objects) on both the MCP and prompt-tag paths;
+invalid arguments fail instead of being handed to the client as empty input.
+
 When the route is not a free `opencode` model, `src/serve-tool-bridge.js` runs
 an in-process loopback MCP server. `startOpencodeServer` merges
 `mcp.servers.openbridge` and the hidden `openbridge` agent into
