@@ -515,12 +515,12 @@ provided.
   never rewrite the launch window. Pass `--verbose` to log
   `[openbridge] context selection: request=... window=... mode=...` at startup.
   See [context window stuck at 32.8k](docs/troubleshooting.md#context-window-stuck-at-328k).
-  Two Claude Code context behaviors are tracked as implementation issues:
-  [#180](https://github.com/d-kavinraja/openbridge/issues/180) (built-in
-  `/context` stays on the launch window after mid-session `/model` switches) and
-  [#181](https://github.com/d-kavinraja/openbridge/issues/181) (`/clear` keeps a
-  local system-prompt/tools/skills baseline in `/context`); the unpinned
-  own-window default evaluation is tracked in
+  OpenBridge shows the selected model's live window in its statusLine while
+  Claude Code's built-in `/context` stays on the launch denominator after a
+  mid-session `/model` switch ([#180](https://github.com/d-kavinraja/openbridge/issues/180)),
+  and reports the pre-turn and post-`/clear` baseline accurately instead of a
+  zero tracker ([#181](https://github.com/d-kavinraja/openbridge/issues/181)).
+  The unpinned own-window default evaluation remains open in
   [#182](https://github.com/d-kavinraja/openbridge/issues/182). When the safe
   launch floor is narrower than the model's own window, startup prints a tip
   with `openbridge -m <provider>/<model> claude` and the

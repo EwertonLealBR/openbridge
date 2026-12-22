@@ -312,10 +312,12 @@ Recovery:
   mid-session `/model` switch changes the request model but leaves the built-in
   `/context` denominator on the launch value. The live `statusLine` shows the
   selected model's true catalog window and marks the difference with
-  `[≠launch:... → /context stale]`; see issue #180.
+  `[≠launch:... → /context stale]`; this statusLine behavior is covered in
+  #180.
 - After `/clear`, built-in `/context` still shows Claude Code's local system
   prompt, tools, skills, and slash-command baseline (roughly `11.5k–11.6k`).
-  That is local accounting, not leaked history; see issue #181. Before the first
+  That is local accounting, not leaked history; the baseline reporting is
+  covered in #181. Before the first
   completed turn the `statusLine` uses Claude Code's stdin `current_usage` /
   `total_input_tokens` and marks it `[pre-turn]` instead of showing a zero
   tracker baseline.
