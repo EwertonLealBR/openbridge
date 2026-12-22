@@ -7,6 +7,7 @@
 // argument after `claude` is forwarded to the claude binary untouched (so
 // claude's own -p/--print flag never collides with openbridge's).
 
+import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname } from 'node:path';
@@ -1099,6 +1100,7 @@ async function main() {
     overrideConflict: Boolean(launchInfo?.overrideConflict),
   };
   const haikuProvider = upstream.haikuProvider || upstream.providerId;
+  const proxyAuthToken = randomBytes(32).toString('hex');
   const stepProxy = ui.beginStep('Starting translation proxy');
   try {
     proxy = await startProxy({
@@ -1115,6 +1117,7 @@ async function main() {
       resumeSessionId: resumeSessionId || null,
       resumeMode,
       lockModel: explicitModel,
+      authToken: proxyAuthToken,
       recordStats: true,
       resolveModelContextInfo: (request) => contextResolver.resolve(request),
       contextTab,
@@ -1298,7 +1301,7 @@ async function main() {
   const childEnv = buildClaudeEnv({
     env: process.env,
     port: proxy.port,
-    token: 'openbridge-local',
+    token: proxyAuthToken,
     lockModel: explicitModel,
     model: sessionModel,
     haikuModel: hasRestoredRoute && !routes.small?.explicit ? restoredSession.model : servedHaiku,

@@ -572,6 +572,14 @@ OpenBridge is deliberately small:
   rewritten; the child gets an isolated settings file.
 - **No shell interpolation.** Model ids, paths and prompts are passed as argv,
   never through `shell: true` with an args array.
+- **Local proxy hardening.** Each launch generates a 256-bit random token and
+  passes it to Claude Code via `ANTHROPIC_AUTH_TOKEN`. Scoped and root
+  `POST /v1/messages` and `POST /v1/messages/count_tokens` require that token
+  (`Authorization: Bearer` or `x-api-key`, constant-time check) and
+  `Content-Type: application/json`. All proxy endpoints reject any `Origin`
+  header and non-loopback `Host` values; `/healthz`, `/v1/models`, and
+  `/openbridge/context` remain unauthenticated on loopback. See
+  [SECURITY.md](SECURITY.md).
 
 ## Troubleshooting
 
