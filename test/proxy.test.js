@@ -9376,6 +9376,43 @@ test('stats CLI: invalid --since exits cleanly without a RangeError stack', asyn
   assert.doesNotThrow(() => JSON.parse(valid.stdout));
 });
 
+async function isPidAlive(pid, {
+  platform = process.platform,
+  killImpl = process.kill,
+  readStat = (p) => readFile(`/proc/${p}/stat`, 'utf8'),
+} = {}) {
+  try {
+    killImpl(pid, 0);
+  } catch (err) {
+    if (err?.code === 'EPERM') return true;
+    return false;
+  }
+  if (platform !== 'linux') return true;
+  try {
+    const statText = await readStat(pid);
+    const closeParen = statText.lastIndexOf(')');
+    if (closeParen === -1) return true;
+    const state = statText.slice(closeParen + 1).trimStart()[0];
+    return state !== 'Z' && state !== 'X';
+  } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ESRCH') return false;
+    return true;
+  }
+}
+
+test('isPidAlive: treats Linux zombie/dead states and reaped /proc entries as dead while keeping live processes alive', async () => {
+  const noopKill = () => {};
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: noopKill, readStat: async () => '123 (node) Z 1 123 123 0 -1' }), false);
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: noopKill, readStat: async () => '123 (sleep (1) test) Z 1 123 123' }), false);
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: noopKill, readStat: async () => '123 (node) X 1 123 123' }), false);
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: noopKill, readStat: async () => '123 (node) S 1 123 123' }), true);
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: noopKill, readStat: async () => '123 (sleep (1)) R 1 123 123' }), true);
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: noopKill, readStat: async () => { throw Object.assign(new Error('missing'), { code: 'ENOENT' }); } }), false);
+  assert.equal(await isPidAlive(123, { platform: 'win32', killImpl: noopKill, readStat: async () => { throw new Error('should not read /proc'); } }), true);
+  assert.equal(await isPidAlive(123, { platform: 'linux', killImpl: () => { throw Object.assign(new Error('nope'), { code: 'ESRCH' }); } }), false);
+  assert.equal(await isPidAlive(123, { platform: 'win32', killImpl: () => { throw Object.assign(new Error('perm'), { code: 'EPERM' }); } }), true);
+});
+
 test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, and models timeout', async (t) => {
   const posixSignals = [];
   const posixChild = Object.assign(new EventEmitter(), { pid: 4242, exitCode: null, signalCode: null, kill: (s) => posixSignals.push(['child', s]) });
@@ -9436,7 +9473,8 @@ test('killProcessTree & lifecycle: POSIX/Windows tree kill, closeServe abort, an
   const pid = Number(await readFile(pidFile, 'utf8'));
   let alive = true;
   for (let i = 0; i < 40 && alive; i++) {
-    try { process.kill(pid, 0); } catch { alive = false; break; }
+    alive = await isPidAlive(pid);
+    if (!alive) break;
     await new Promise((r) => setTimeout(r, 50));
   }
   if (alive) { try { process.kill(pid, 'SIGKILL'); } catch {} }
