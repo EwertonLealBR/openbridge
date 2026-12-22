@@ -300,12 +300,12 @@ export function parseCli(argv) {
  * Returns null when the CLI cannot answer, so callers fall back to provider
  * /models endpoints.
  */
-async function opencodeModelList(install, log = () => {}, { refresh = false } = {}) {
+async function opencodeModelList(install, log = () => {}, { refresh = false, env = process.env } = {}) {
   if (!install.binary) return null;
   const res = await runOpencodeModels({
     binary: install.binary,
     cwd: process.cwd(),
-    refresh: refresh || process.env.OPENBRIDGE_REFRESH === '1',
+    refresh: refresh || env.OPENBRIDGE_REFRESH === '1',
   });
   if (res.note) log(res.note);
   if (!res.ok) {
@@ -315,7 +315,7 @@ async function opencodeModelList(install, log = () => {}, { refresh = false } = 
   return res;
 }
 
-export function resolveLaunchModels({ flags, models, config, providerIds, env = process.env, persistedModel = null }) {
+export function resolveLaunchModels({ flags, models, config, providerIds, env = process.env, homedir = undefined, persistedModel = null }) {
   const modelOverride = flags.model || env.OPENBRIDGE_MODEL?.trim();
   const haikuOverride = flags.haikuModel || env.OPENBRIDGE_HAIKU_MODEL?.trim();
   const aliases = resolveModelAliases({ config, env, models, providerIds });
@@ -324,7 +324,7 @@ export function resolveLaunchModels({ flags, models, config, providerIds, env = 
     models, config, providerIds: scope, aliases, modelOverride, persistedModel,
     overrideSource: flags.model ? '--model flag' : 'OPENBRIDGE_MODEL env',
     preferFavorites: env.OPENBRIDGE_PREFER_FAVORITES === '1',
-    favorites: readFavorites({ env }),
+    favorites: readFavorites({ env, ...(homedir ? { homedir } : {}) }),
   });
   const small = selectSmallModel({
     models, config, aliases, allProviderIds: providerIds,
@@ -336,13 +336,37 @@ export function resolveLaunchModels({ flags, models, config, providerIds, env = 
   return { initial, small, aliases, lockModel: initial?.explicit === true };
 }
 
+/**
+ * Apply the launch-only model readiness checks shared by launch and doctor.
+ * A valid explicit/default route is already ready; otherwise mirror launch's
+ * actionable errors for a missing provider catalog or agent-capable model.
+ */
+export function assertLaunchModelReadiness({ flags = {}, models = [], providerIds = [], initial = null } = {}) {
+  if (initial) return;
+  const catalog = Array.isArray(models) ? models : [];
+  const routable = Array.isArray(providerIds) ? providerIds : [];
+  if (flags.provider && catalog.length && !catalog.some((m) => m && m.provider === flags.provider)) {
+    throw new OpenBridgeError(`Provider "${flags.provider}" has no chat models in your OpenCode installation.`, {
+      hint: `OpenCode reports ${catalog.length} models in total. Run \`openbridge --list\` to see them, or \`opencode auth login\` to connect ${flags.provider}.`,
+      code: 'NO_PROVIDER_MODELS',
+    });
+  }
+  if (routable.length && catalog.some((m) => m && m.tools !== false && routable.includes(m.provider))) {
+    const scopeLabel = flags.provider ? `provider "${flags.provider}"` : 'the connected providers';
+    throw new OpenBridgeError(`No agent-capable model found for ${scopeLabel}.`, {
+      hint: 'Only code-completion-only models are available. Connect a chat-capable provider, or pass --model with a chat model id.',
+      code: 'NO_AGENT_MODEL',
+    });
+  }
+}
+
 const createVerboseLog = (verbose) => (m) => {
   if (verbose) process.stderr.write(`${m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`}\n`);
 };
 
 const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
 
-async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, refresh = false, log = () => {}, warn = null, homedir = undefined, timeoutMs = undefined } = {}) {
+async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, refresh = false, log = () => {}, warn = null, homedir = undefined, timeoutMs = undefined, allowSpawn = true } = {}) {
   const disabled = env.OPENBRIDGE_LIVE_CATALOG === '0';
   const offline = env.OPENBRIDGE_OFFLINE === '1';
   const enabled = !disabled && !offline;
@@ -354,7 +378,7 @@ async function hydrateDiscoveryWithLiveCatalog(install, { env = process.env, ref
         ...(homedir ? { homedir } : {}),
         ...(timeoutMs ? { timeoutMs } : {}),
         forceRefresh: Boolean(refresh),
-        allowSpawn: !offline,
+        allowSpawn: allowSpawn && !offline,
         log,
       })
     : { ok: false, reason: disabled ? 'disabled' : 'offline', models: [], providers: [], providerById: {}, credentials: {} };
@@ -504,9 +528,8 @@ function dbAuthWarning(discovery) {
   return null;
 }
 
-export async function runDoctor({ env = process.env, probe = false, loadSqlite } = {}) {
+export async function runDoctor({ env = process.env, homedir = resolveHomedir(env), probe = false, loadSqlite } = {}) {
   const checks = [];
-  const homedir = resolveHomedir(env);
   const add = (id, name, status, detail, hint) => checks.push({ id, name, status, detail, ...(hint ? { hint } : {}) });
   const nodeMajor = Number.parseInt(process.versions.node.split('.')[0], 10);
   const install = detectInstallation({ homedir, env, ...(loadSqlite ? { loadSqlite } : {}) });
@@ -524,7 +547,7 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   // Match --list/launch precedence: the live OpenCode service catalog is
   // authoritative for credentials and providers when it is available. Doctor
   // stays read-only (no refresh) and bounded by the catalog's own timeouts.
-  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, { env, homedir, log: () => {} });
+  const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, { env, homedir, allowSpawn: false, log: () => {} });
   const liveStatus = liveCatalogStatus(liveCatalog, env);
 
   const claudeExec = findClaudeExecutable({ env });
@@ -540,16 +563,67 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   }
   const connected = listConnectedProviders({ discovery: install.discovery, env }).filter((p) => p.connected);
   const badCreds = connected.filter((p) => !p.viaServe && (!p.token || typeof p.token !== 'string' || !p.token.trim()));
-  const probeSummary = probe && connected.length ? (await syncAllCatalogs({ providers: connected, discovery: install.discovery, timeoutMs: 2000 })).summary : null;
+  const syncTimeout = syncTimeoutFromEnv(env);
+  // A normal doctor run is read-only: use the already available live service
+  // catalog, but never spawn `opencode models` or fall back to provider fetches.
+  // `--probe` explicitly opts into provider catalog checks and their timeout.
+  const liveModels = liveCatalog.ok
+    ? (liveCatalog.models || []).filter((m) => m && m.tools !== false).map((m) => ({
+        ...m,
+        id: `${m.provider}/${m.modelId}`,
+        live: true,
+        source: 'opencode-service',
+      }))
+    : [];
+  const shouldSync = Boolean(probe && connected.length);
+  const sync = shouldSync
+    ? await syncAllCatalogs({
+        providers: connected,
+        discovery: install.discovery,
+        ...(syncTimeout ? { timeoutMs: syncTimeout } : {}),
+      })
+    : { models: liveModels, summary: [] };
+  const probeSummary = probe ? sync.summary : null;
+  const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
+  const persistedModel = readClaudeUserModel({ env, homedir }) || readRememberedModel({ env, homedir })?.lastModel || null;
+  let readinessError = null;
+  const readinessVerified = Boolean(probe || liveCatalog.ok);
+  if (readinessVerified) {
+    try {
+      const routes = resolveLaunchModels({
+        flags: { model: null, haikuModel: null, provider: null },
+        models: sync.models,
+        config: install.discovery.config,
+        providerIds: routableIds,
+        env,
+        homedir,
+        persistedModel,
+      });
+      assertLaunchModelReadiness({ flags: { model: null, haikuModel: null, provider: null }, models: sync.models, providerIds: routableIds, initial: routes.initial });
+    } catch (err) {
+      readinessError = err;
+    }
+  }
+  const readinessUnverified = connected.length > 0 && !readinessVerified;
   const probeFails = probeSummary ? probeSummary.filter((s) => !s.ok) : [];
   if (authCorrupt || !connected.length) {
     const detail = authCorrupt ? `corrupt auth.json at ${install.discovery.authPath}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : dbUnavailable ? `0 connected providers (opencode.db at ${install.discovery.dbPath} requires node:sqlite on Node >=22.5.0)` : '0 connected providers';
     const hint = authCorrupt ? `Fix invalid JSON in ${install.discovery.authPath}.` : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`), or export OPENBRIDGE_ZEN_API_KEY.' : dbUnavailable ? 'Upgrade Node.js to >=22.5.0 to read opencode.db offline, start the live OpenCode service, or export OPENBRIDGE_ZEN_API_KEY.' : 'Run `opencode auth login` or export OPENBRIDGE_ZEN_API_KEY.';
     add('providers', 'Providers & credentials', 'FAIL', `${detail}; ${liveStatus}`, hint);
-  } else if (badCreds.length || connected.every((p) => !p.routable) || probeFails.length || dbCorrupt) {
-    const why = badCreds.length ? `invalid credentials (${badCreds.map((p) => p.id).join(', ')})` : probeFails.length ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}` : dbCorrupt ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}` : 'no routable providers';
-    const hint = probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : 'Verify provider credentials in auth.json or env.';
-    add('providers', 'Providers & credentials', 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, hint);
+  } else if (readinessError || readinessUnverified || badCreds.length || connected.every((p) => !p.routable) || probeFails.length || dbCorrupt) {
+    const why = readinessError
+      ? `model readiness failed (${readinessError.code || 'MODEL_NOT_READY'}): ${readinessError.message}`
+      : badCreds.length
+        ? `invalid credentials (${badCreds.map((p) => p.id).join(', ')})`
+        : probeFails.length
+          ? `probe failed for ${probeFails.map((s) => s.provider).join(', ')}`
+          : dbCorrupt
+            ? `failed to parse opencode.db at ${install.discovery.dbPath}${install.discovery.dbAuthError ? ` (${install.discovery.dbAuthError})` : ''}`
+            : connected.every((p) => !p.routable)
+              ? 'no routable providers'
+              : 'model readiness not verified (live catalog unavailable)';
+    const hint = readinessError?.hint || (badCreds.length ? 'Verify provider credentials in auth.json or env.' : probeFails.length ? 'Check network access or credentials for failing providers.' : dbCorrupt ? 'Repair or re-authenticate opencode.db (`opencode auth login`).' : readinessUnverified ? 'Run `openbridge doctor --probe` to verify provider model readiness.' : 'Verify provider credentials in auth.json or env.');
+    add('providers', 'Providers & credentials', readinessError ? 'FAIL' : 'WARN', `${connected.length} connected (${connected.map((p) => p.id).join(', ')}); ${why}; ${liveStatus}`, hint);
   } else {
     add('providers', 'Providers & credentials', 'PASS', `${connected.length} connected (${connected.map((p) => p.id).join(', ')})${probeSummary ? `; probed ${probeSummary.map((s) => `${s.provider}:${s.count}`).join(', ')}` : ''}; ${liveStatus}`);
   }
@@ -582,7 +656,7 @@ export async function runDoctor({ env = process.env, probe = false, loadSqlite }
   return { ok: !checks.some((c) => c.status === 'FAIL'), version: VERSION, platform: process.platform, arch: process.arch, checks, env: redactedEnv, nextSteps: checks.filter((c) => c.hint).map((c) => c.hint) };
 }
 
-async function doDoctor(args = [], help = false) {
+async function doDoctor(args = [], help = false, { env = process.env, homedir = resolveHomedir(env) } = {}) {
   let json = false, probe = false;
   for (const a of args) {
     if (a === '--json') json = true;
@@ -591,7 +665,7 @@ async function doDoctor(args = [], help = false) {
     else throw Object.assign(new Error(`Unknown doctor flag: ${a}`), { usageError: true });
   }
   if (help) return showUsage('Usage: openbridge doctor [--json] [--probe]');
-  const report = await runDoctor({ env: process.env, probe });
+  const report = await runDoctor({ env, homedir, probe });
   if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } else {
@@ -607,8 +681,8 @@ async function doDoctor(args = [], help = false) {
   process.exitCode = report.ok ? 0 : 1;
 }
 
-async function doList(flags) {
-  const install = detectInstallation({ env: process.env });
+async function doList(flags, { env = process.env, homedir = resolveHomedir(env) } = {}) {
+  const install = detectInstallation({ homedir, env });
   for (const issue of install.discovery.configErrors || []) {
     process.stderr.write(`[openbridge] invalid JSONC: ${issue.path} (${issue.error})\n`);
   }
@@ -619,11 +693,13 @@ async function doList(flags) {
   }
   const log = createVerboseLog(flags.verbose);
   const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, {
+    env,
+    homedir,
     refresh: flags.refresh,
     log,
     warn: (m) => process.stderr.write(`${m}\n`),
   });
-  const available = listConnectedProviders({ discovery: install.discovery, env: process.env })
+  const available = listConnectedProviders({ discovery: install.discovery, env })
     .filter((p) => p.connected);
   const connected = flags.provider ? available.filter((p) => p.id === flags.provider) : available;
   if (flags.provider && !connected.length) {
@@ -642,8 +718,8 @@ async function doList(flags) {
 
   // Live OpenCode service catalog is authoritative when available; otherwise
   // fall back to `opencode models` + provider /models + cache metadata.
-  const syncTimeout = syncTimeoutFromEnv(process.env);
-  const cli = liveCatalog.ok ? null : await opencodeModelList(install, log, { refresh: flags.refresh });
+  const syncTimeout = syncTimeoutFromEnv(env);
+  const cli = liveCatalog.ok ? null : await opencodeModelList(install, log, { refresh: flags.refresh, env });
   const cliModels = cli && flags.provider
     ? cli.models.filter((m) => m.provider === flags.provider)
     : cli ? cli.models : null;
@@ -658,14 +734,14 @@ async function doList(flags) {
   const routableIds = connected.filter((p) => p.routable).map((p) => p.id);
     // Resolve routes through the same helper launch uses so the preview can't drift.
   // (Launch also considers a resumed session's pinned model; --list has no resume.)
-  const hasExplicitOverride = Boolean(flags.model || (process.env.OPENBRIDGE_MODEL || '').trim());
+  const hasExplicitOverride = Boolean(flags.model || (env.OPENBRIDGE_MODEL || '').trim());
   const persistedModel = hasExplicitOverride
     ? null
-    : readClaudeUserModel({ env: process.env }) || readRememberedModel({ env: process.env })?.lastModel || null;
+    : readClaudeUserModel({ env, homedir }) || readRememberedModel({ env, homedir })?.lastModel || null;
   let routes;
   try {
     routes = resolveLaunchModels({
-      flags, models: sync.models, config: install.discovery.config, providerIds: routableIds,
+      flags, models: sync.models, config: install.discovery.config, providerIds: routableIds, env, homedir,
       persistedModel,
     });
   } catch (err) {
@@ -678,7 +754,7 @@ async function doList(flags) {
     return;
   }
   const { initial, small } = routes;
-  const favorites = readFavorites({ env: process.env });
+  const favorites = readFavorites({ env, homedir });
   const catalog = buildModelCatalog(sync.models, {
     defaultRoute: initial,
     favorites,
@@ -743,6 +819,8 @@ async function doList(flags) {
 
 async function main() {
   const { flags, command, claudeArgs, favoritesArgs, statsArgs, doctorArgs } = parseCli(process.argv.slice(2));
+  const env = process.env;
+  const homedir = resolveHomedir(env);
 
   if (flags.version && !flags.help) {
     process.stdout.write(`openbridge ${VERSION}\n`);
@@ -751,10 +829,10 @@ async function main() {
   }
   if (command === 'favorites') { await doFavorites(favoritesArgs, flags); return; }
   if (command === 'stats') { doStats(statsArgs, flags.help); return; }
-  if (command === 'doctor') { await doDoctor(doctorArgs, flags.help); return; }
+  if (command === 'doctor') { await doDoctor(doctorArgs, flags.help, { env, homedir }); return; }
   if (flags.help) return showUsage(HELP);
   if (flags.list) {
-    await doList(flags);
+    await doList(flags, { env, homedir });
     return;
   }
   if (!command) {
@@ -782,11 +860,11 @@ async function main() {
   // normal launches (keeping --verbose stderr logs clean); print mode keeps
   // stdout pristine and falls back to a clean non-animated frame on stderr.
   const printMode = isPrintMode(claudeArgs);
-  const { bannerStream, interactive } = preflightTarget({ printMode, env: process.env });
+  const { bannerStream, interactive } = preflightTarget({ printMode, env });
   const ui = createPreflight({
     enabled: interactive,
     version: VERSION,
-    env: process.env,
+    env,
     bannerStream,
     bannerAnimate: !printMode,
   });
@@ -836,7 +914,7 @@ async function main() {
 
   // ---- Step 1: OpenCode installation check --------------------------------
   const stepInstall = ui.beginStep('Checking OpenCode installation');
-  const install = detectInstallation({ env: process.env });
+  const install = detectInstallation({ homedir, env });
   for (const issue of install.discovery.configErrors || []) {
     warn(`invalid JSONC: ${issue.path} (${issue.error})`);
   }
@@ -847,7 +925,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const opencodeVersion = detectOpencodeCliVersion({ binary: install.binary, env: process.env });
+  const opencodeVersion = detectOpencodeCliVersion({ binary: install.binary, env });
   const authKeys = Object.keys(install.discovery.auth || {});
   const authStatus = install.discovery.authPath
     ? authKeys.length
@@ -862,6 +940,8 @@ async function main() {
 
   // ---- Live OpenCode service catalog (credentials + models) -------------- 
   const liveCatalog = await hydrateDiscoveryWithLiveCatalog(install, {
+    env,
+    homedir,
     refresh: flags.refresh,
     log,
     warn,
@@ -869,7 +949,7 @@ async function main() {
 
   // ---- Step 2: connected providers ---------------------------------------
   const stepProviders = ui.beginStep('Finding connected providers');
-  const providers = listConnectedProviders({ discovery: install.discovery, env: process.env });
+  const providers = listConnectedProviders({ discovery: install.discovery, env });
   const connected = providers.filter((p) => p.connected);
   if (!connected.length) {
     stepProviders.fail('none connected');
@@ -884,8 +964,8 @@ async function main() {
 
   // ---- Step 3: OpenCode's own model catalog (+ metadata enrichment) ------
   const stepSync = ui.beginStep('Syncing models from OpenCode');
-  const syncTimeout = syncTimeoutFromEnv(process.env);
-  const cli = liveCatalog.ok ? null : await opencodeModelList(install, log, { refresh: flags.refresh });
+  const syncTimeout = syncTimeoutFromEnv(env);
+  const cli = liveCatalog.ok ? null : await opencodeModelList(install, log, { refresh: flags.refresh, env });
   const sync = await syncAllCatalogs({
     providers: connected,
     discovery: install.discovery,
@@ -903,14 +983,14 @@ async function main() {
 
   // ---- Resolve the initial default route (flags / config) ----------------
   const providerFlag = flags.provider;
-  const hasExplicitOverride = Boolean(flags.model || (process.env.OPENBRIDGE_MODEL || '').trim());
+  const hasExplicitOverride = Boolean(flags.model || (env.OPENBRIDGE_MODEL || '').trim());
   const resumeMode = hasResumeFlag(claudeArgs);
   const resumeSessionId = extractResumeSessionId(claudeArgs);
   const restoredSession = resumeSessionId
-    ? readSessionModel(resumeSessionId, { env: process.env })
+    ? readSessionModel(resumeSessionId, { env, homedir })
     : null;
-  const savedClaudeModel = readClaudeUserModel({ env: process.env });
-  const rememberedModel = readRememberedModel({ env: process.env });
+  const savedClaudeModel = readClaudeUserModel({ env, homedir });
+  const rememberedModel = readRememberedModel({ env, homedir });
   const rememberGatewayModel = (value) => {
     if (typeof value !== 'string') return;
     const clean = value.trim().replace(/\[[^\]]*\]$/, '');
@@ -919,7 +999,7 @@ async function main() {
     const ref = normalized && normalized.startsWith('claude-code/') ? normalized.slice('claude-code/'.length) : normalized;
     const slash = ref ? ref.indexOf('/') : -1;
     if (slash > 0 && slash < ref.length - 1) {
-      rememberModelSelection({ provider: ref.slice(0, slash), modelId: ref.slice(slash + 1), env: process.env });
+      rememberModelSelection({ provider: ref.slice(0, slash), modelId: ref.slice(slash + 1), env, homedir });
     }
   };
   rememberGatewayModel(savedClaudeModel);
@@ -933,10 +1013,11 @@ async function main() {
   let upstream;
   try {
     routes = resolveLaunchModels({
-      flags, models: sync.models, config: install.discovery.config, providerIds: routableIds,
+      flags, models: sync.models, config: install.discovery.config, providerIds: routableIds, env, homedir,
       persistedModel: persistedForDefault,
     });
     const { initial, small } = routes;
+    assertLaunchModelReadiness({ flags, models: sync.models, providerIds: routableIds, initial });
     if (initial) {
       const entry = connected.find((p) => p.id === initial.provider) || {};
       upstream = {
@@ -957,26 +1038,13 @@ async function main() {
         authScheme: entry.authScheme,
         models: sync.models.filter((m) => m.provider === initial.provider),
       };
-    } else if (providerFlag && sync.models.length && !sync.models.some((m) => m.provider === providerFlag)) {
-      // The provider is named explicitly but OpenCode offers no models for it
-      // (not connected, disabled, or a subscription that is not active).
-      throw new OpenBridgeError(`Provider "${providerFlag}" has no chat models in your OpenCode installation.`, {
-        hint: `OpenCode reports ${sync.models.length} models in total. Run \`openbridge --list\` to see them, or \`opencode auth login\` to connect ${providerFlag}.`,
-        code: 'NO_PROVIDER_MODELS',
-      });
-    } else if (routableIds.length && sync.models.some((m) => m && m.tools !== false && routableIds.includes(m.provider))) {
-      const scopeLabel = providerFlag ? `provider "${providerFlag}"` : 'the connected providers';
-      throw new OpenBridgeError(`No agent-capable model found for ${scopeLabel}.`, {
-        hint: 'Only code-completion-only models are available. Connect a chat-capable provider, or pass --model with a chat model id.',
-        code: 'NO_AGENT_MODEL',
-      });
     } else {
       // No usable route in the synced catalog (e.g. --provider with no key):
       // fall back to the resolver so the user gets an actionable error.
       upstream = await resolveUpstream({
         discovery: install.discovery,
         providerOverride: providerFlag,
-        env: process.env,
+        env,
         log,
       });
     }
@@ -995,7 +1063,7 @@ async function main() {
 
   // ---- Locate Claude Code -------------------------------------------------
   const stepClaude = ui.beginStep('Locating Claude Code');
-  const claudeExec = findClaudeExecutable();
+  const claudeExec = findClaudeExecutable({ env });
   if (!claudeExec) {
     stepClaude.fail('not found');
     cleanupUi();
@@ -1055,10 +1123,11 @@ async function main() {
       try {
         const live = await fetchOpencodeServiceCatalog({
           discovery: install.discovery,
+          homedir,
           forceRefresh: true,
           allowSpawn: false,
           timeoutMs: 2000,
-          env: process.env,
+          env,
         });
         if (live?.ok && Array.isArray(live.models)) {
           combined.push(...live.models.map((m) => ({ ...m, id: m.id || `${m.provider}/${m.modelId}` })));
@@ -1087,7 +1156,7 @@ async function main() {
     ? sync.models.filter((m) => m && m.provider === upstream.providerId && m.tools !== false)
     : [];
   const ownContextTokens = launchInfo.contextTokens ?? modelContextLimit(sync.models, upstream?.providerId, upstream?.model);
-  const ownWindowMode = isOwnWindowLaunchEnabled(process.env);
+  const ownWindowMode = isOwnWindowLaunchEnabled(env);
   const effectiveContextTokens = resolveLaunchContextTokens({
     contextTokens: ownContextTokens ?? null,
     models: launchProviderModels,
@@ -1237,7 +1306,7 @@ async function main() {
   let forwardArgs = withInitialModel(claudeArgs, servedDefault, {
     force: explicitModel,
   });
-  const claudeVersion = detectClaudeVersion({ execPath: claudeExec, env: process.env });
+  const claudeVersion = detectClaudeVersion({ execPath: claudeExec, env });
   const supportsDefaultModel = claudeSupportsDefaultModel(claudeVersion);
   const initialSettingsModel = explicitModel
     ? servedDefault
@@ -1258,9 +1327,9 @@ async function main() {
       /* best effort */
     }
   };
-  const statusLineState = detectClaudeStatusLine({ env: process.env, cwd: process.cwd() });
-  const statusLineDisabled = process.env.OPENBRIDGE_DISABLE_STATUSLINE === '1';
-  const statusLineOverride = process.env.OPENBRIDGE_STATUSLINE_OVERRIDE === '1';
+  const statusLineState = detectClaudeStatusLine({ env, homedir, cwd: process.cwd() });
+  const statusLineDisabled = env.OPENBRIDGE_DISABLE_STATUSLINE === '1';
+  const statusLineOverride = env.OPENBRIDGE_STATUSLINE_OVERRIDE === '1';
   const hasExistingStatusLine = statusLineState.present;
   const useStatusLine = !statusLineDisabled && (!hasExistingStatusLine || statusLineOverride);
   let launchExtraSettings = null;
@@ -1278,14 +1347,16 @@ async function main() {
     // it, both before launch and on exit; capture a `/model` choice into the
     // global preferred default before sanitizing the user settings file.
     settingsGuard = createClaudeSettingsGuard({
-      env: process.env,
+      env,
+      homedir,
       onSelectedGatewayModel: rememberGatewayModel,
     });
     launchSettings = createLaunchSettings({
       model: initialSettingsModel,
       allowEmpty: !initialSettingsModel && (resumeMode || supportsDefaultModel || Boolean(launchExtraSettings)),
       extraSettings: launchExtraSettings,
-      env: process.env,
+      env,
+      homedir,
     });
     if (launchSettings) forwardArgs = withSettingsFile(forwardArgs, launchSettings.path);
   } catch (err) {
@@ -1302,7 +1373,7 @@ async function main() {
 
   // ---- Spawn claude; everything after "claude" is forwarded ----------------
   const childEnv = buildClaudeEnv({
-    env: process.env,
+    env,
     port: proxy.port,
     token: proxyAuthToken,
     lockModel: explicitModel,
