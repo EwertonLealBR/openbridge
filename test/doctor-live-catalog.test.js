@@ -4,10 +4,12 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import http from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   detectInstallation,
@@ -16,7 +18,9 @@ import {
   mergeDiscoveryAuth,
   resetOpencodeCaches,
 } from '../src/opencode.js';
-import { runDoctor } from '../bin/cli.js';
+import { assertLaunchModelReadiness, runDoctor } from '../bin/cli.js';
+
+const CLI = fileURLToPath(new URL('../bin/cli.js', import.meta.url));
 
 function startServer(handler) {
   return new Promise((resolve) => {
@@ -34,49 +38,51 @@ function sendJson(res, value, status = 200) {
 
 /** A local OpenCode service exposing an entitled Go workspace and a Console.
  *  `requests` records every path so tests can prove when it was not contacted. */
-async function startLiveService() {
+async function startLiveService({ models = null } = {}) {
   const requests = [];
+  const defaultModels = [
+    {
+      id: 'big-pickle',
+      modelID: 'big-pickle',
+      providerID: 'opencode',
+      type: 'chat',
+      name: 'Big Pickle',
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+      context: 32768,
+      enabled: true,
+      status: 'active',
+    },
+    {
+      id: 'glm-5.3',
+      modelID: 'glm-5.3',
+      providerID: 'opencode-go',
+      type: 'chat',
+      name: 'GLM 5.3',
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+      context: 32768,
+      enabled: true,
+      status: 'active',
+    },
+    {
+      id: 'alpha-1',
+      modelID: 'alpha-1',
+      providerID: 'console-alpha',
+      type: 'chat',
+      name: 'Alpha 1',
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: 'https://opencode.ai/inference/custom/conn_alpha' },
+      context: 32768,
+      enabled: true,
+      status: 'active',
+    },
+  ];
   const server = await startServer((req, res) => {
     requests.push(req.url);
     if (req.url === '/api/info') return sendJson(res, { version: '2.6.3', pid: 4321 });
     if (req.url === '/api/model') {
-      return sendJson(res, {
-        data: [
-          {
-            id: 'big-pickle',
-            modelID: 'big-pickle',
-            providerID: 'opencode',
-            type: 'chat',
-            name: 'Big Pickle',
-            package: '@opencode/ai/providers/openai-compatible',
-            settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
-            enabled: true,
-            status: 'active',
-          },
-          {
-            id: 'glm-5.3',
-            modelID: 'glm-5.3',
-            providerID: 'opencode-go',
-            type: 'chat',
-            name: 'GLM 5.3',
-            package: '@opencode/ai/providers/openai-compatible',
-            settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
-            enabled: true,
-            status: 'active',
-          },
-          {
-            id: 'alpha-1',
-            modelID: 'alpha-1',
-            providerID: 'console-alpha',
-            type: 'chat',
-            name: 'Alpha 1',
-            package: '@opencode/ai/providers/openai-compatible',
-            settings: { baseURL: 'https://opencode.ai/inference/custom/conn_alpha' },
-            enabled: true,
-            status: 'active',
-          },
-        ],
-      });
+      return sendJson(res, { data: models || defaultModels });
     }
     if (req.url === '/api/provider') {
       return sendJson(res, {
@@ -140,6 +146,21 @@ async function makeDoctorEnv(t, servicePort) {
 
 const providersCheck = (report) => report.checks.find((c) => c.id === 'providers');
 
+function runCli(env, ...args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, ...args], {
+      cwd: process.cwd(),
+      env: { ...process.env, ...env },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
 test('doctor hydrates the live OpenCode catalog so provider checks match --list', async (t) => {
   resetOpencodeCaches();
   t.after(() => resetOpencodeCaches());
@@ -194,6 +215,57 @@ test('doctor honors OPENBRIDGE_LIVE_CATALOG=0 and OPENBRIDGE_OFFLINE=1 without c
   assert.match(offline.detail, /; offline$/);
   assert.match(offline.detail, /1 connected \(opencode\)/);
   assert.equal(requests.length, before, 'offline mode must not query the live service');
+});
+
+test('--list uses the redirected HOME/XDG service descriptor for live discovery', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  const { server } = await startLiveService();
+  t.after(() => server.close());
+  const { env } = await makeDoctorEnv(t, portOf(server));
+
+  const result = await runCli({ ...env, OPENBRIDGE_SYNC_TIMEOUT_MS: '50' }, '--list');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /live service:/);
+  assert.match(result.stdout, /opencode-go/);
+  assert.match(result.stdout, /Default route: claude-code\//);
+});
+
+test('doctor reports the same no-agent-model readiness failure as launch', async (t) => {
+  resetOpencodeCaches();
+  t.after(() => resetOpencodeCaches());
+  const { server } = await startLiveService({
+    models: [{
+      id: 'starcoder-completion',
+      modelID: 'starcoder-completion',
+      providerID: 'opencode',
+      type: 'chat',
+      name: 'StarCoder completion',
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: 'https://opencode.ai/inference/openai/v1' },
+      context: 32768,
+      enabled: true,
+      status: 'active',
+    }],
+  });
+  t.after(() => server.close());
+  const { env } = await makeDoctorEnv(t, portOf(server));
+
+  const report = await runDoctor({ env });
+  const providers = providersCheck(report);
+  assert.equal(report.ok, false);
+  assert.equal(providers.status, 'FAIL');
+  assert.match(providers.detail, /NO_AGENT_MODEL/);
+  assert.match(providers.detail, /No agent-capable model found/);
+  assert.throws(
+    () => assertLaunchModelReadiness({
+      flags: { model: null, haikuModel: null, provider: null },
+      models: [{ provider: 'opencode', modelId: 'starcoder-completion', tools: true }],
+      providerIds: ['opencode'],
+      initial: null,
+    }),
+    (err) => err?.code === 'NO_AGENT_MODEL',
+  );
 });
 
 test('fetchOpencodeServiceCatalog rejects empty and malformed catalogs without caching them', async (t) => {
