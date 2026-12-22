@@ -8189,9 +8189,9 @@ test('serveChat: creates a plain session without deny-all permissions and sends 
     timeoutMs: 5000,
   });
   assert.equal(answer.text, 'ok');
-  assert.deepEqual(Object.keys(sessionBody), ['title']);
+  assert.deepEqual(Object.keys(sessionBody).sort(), ['permissions', 'title']);
   assert.match(sessionBody.title, /^openbridge:[0-9a-f-]+$/i);
-  assert.equal(Object.hasOwn(sessionBody, 'permissions'), false, 'no deny-all permissions (causes false 429 FreeUsageLimit)');
+  assert.deepEqual(sessionBody.permissions, [{ action: 'question', resource: '*', effect: 'deny' }], 'only interactive question is denied; non-interactive tools stay available');
   assert.match(promptBody.id, /^msg_/, 'prompt idempotency id uses Session.Message.ID format');
   assert.ok(promptBody.text.endsWith('hi'));
   assert.ok(!calls.some((call) => call.endsWith('/api/agent')), 'does not depend on GET /api/agent');

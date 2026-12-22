@@ -377,8 +377,8 @@ permission rules disable Code Mode (`execute`) so MCP tools are listed directly,
 and allow only `openbridge_*` bridge tools. Built-in OpenCode tools stay at the
 default `ask` permission (kept in the model request because OpenCode's free Zen
 tier refuses tool lists that omit them); every internal permission prompt is
-auto-rejected and the run continues, so no OpenCode built-in tool or other MCP
-server tool ever runs here — only Claude Code executes tools. The Claude Code request's own `tools` are published
+auto-rejected and the run continues, so on bridged routes no OpenCode built-in
+tool or other MCP server tool runs here — only Claude Code executes tools. The Claude Code request's own `tools` are published
 through that MCP server; when the OpenCode model calls one, OpenBridge ends the
 OpenCode run and returns a normal Anthropic `tool_use` block (`stop_reason:
 tool_use`). Claude Code keeps permission prompts and tool execution, and the
@@ -393,12 +393,21 @@ non-free and key-backed routes use the bridge. When the serve instance or model
 does not use the bridge (free tier, older serve builds, injected servers, or a
 model that only writes markup), the prompt-based `<openbridge_tool_call>`
 channel remains: complete tags are parsed live and emitted as `tool_use`, and
-near-miss tool names or slightly malformed JSON are salvaged. Live progress for every serve model includes
+near-miss tool names or slightly malformed JSON are salvaged. On these
+prompt-tool/fallback routes the restricted bridge agent is not used; the model
+is still instructed not to call OpenCode built-in tools, and OpenBridge denies
+the interactive `question` tool at session level and auto-cancels pending
+question forms so headless runs cannot deadlock. If a question still remains
+active, the turn fails fast with `SERVE_TOOL_BLOCKED` instead of waiting for the
+stall timeout. Serve prompts preserve prompt-bearing slash-command arguments
+such as `/plan @SKILL.md ...` while stripping local command wrappers and echoes
+(such as `/model` output). Live progress for every serve model includes
 `message_start` before the first token (so Claude Code shows the model and
 elapsed time), real reasoning `thinking_delta` blocks, streamed text, and
 periodic `message_delta` usage updates carrying the running `output_tokens`
-count; no synthetic reasoning, tool activity, or token counts are invented
-while the provider is silent.
+count; tool-state transitions count as progress without letting a permanently
+static waiting tool reset the stall timer, and no synthetic reasoning, tool
+activity, or token counts are invented while the provider is silent.
 
 More detail, including the session state machine and truncation recovery:
 [docs/architecture.md](docs/architecture.md).
@@ -648,7 +657,7 @@ Thanks to everyone who has contributed to **OpenBridge**!
 
 <!-- contributors:start -->
 <p align="left">
-  <a href="https://github.com/d-kavinraja" title="d-kavinraja (157 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
+  <a href="https://github.com/d-kavinraja" title="d-kavinraja (158 contributions)"><img src="assets/contributors/d-kavinraja.svg" width="64" height="64" alt="d-kavinraja"></a>
   <a href="https://github.com/EwertonLealBR" title="EwertonLealBR (17 contributions)"><img src="assets/contributors/EwertonLealBR.svg" width="64" height="64" alt="EwertonLealBR"></a>
   <a href="https://github.com/zt90nqm" title="zt90nqm (14 contributions)"><img src="assets/contributors/zt90nqm.svg" width="64" height="64" alt="zt90nqm"></a>
   <a href="https://github.com/jay23606" title="jay23606 (12 contributions)"><img src="assets/contributors/jay23606.svg" width="64" height="64" alt="jay23606"></a>
