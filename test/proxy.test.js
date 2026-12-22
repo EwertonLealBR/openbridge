@@ -859,7 +859,7 @@ test('count_tokens rejects malformed JSON and structurally invalid bodies with 4
   const proxy = await startProxy({ baseUrl: 'http://127.0.0.1:1', token: 'tok', model: 'm', haikuModel: 'm' });
   t.after(() => proxy.close());
   const check400 = async (body) => {
-    const res = await request(proxy.port, { path: '/v1/messages/count_tokens', body });
+    const res = await request(proxy.port, { path: '/v1/messages/count_tokens', headers: { 'content-type': 'application/json' }, body });
     assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body)}`);
     assert.equal(res.json().error.type, 'invalid_request_error');
   };

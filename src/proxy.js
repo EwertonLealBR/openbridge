@@ -7,7 +7,7 @@
 // quirks of free-tier models.
 
 import http from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   formatQuotaResetText,
   isDirectlyCallableProtocol,
@@ -2246,7 +2246,60 @@ function modelRefForStatusQuery(opts, rawModel) {
   return { provider: opts?.defaultRoute?.provider || 'unknown', modelId: cleaned };
 }
 
+function isLoopbackHostHeader(hostHeader) {
+  if (!hostHeader) return true;
+  if (typeof hostHeader !== 'string') return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === 'localhost' ||
+      hostname === '[::1]' ||
+      hostname === '::1' ||
+      /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContentType(contentType) {
+  if (typeof contentType !== 'string') return false;
+  const mediaType = contentType.split(';', 1)[0].trim().toLowerCase();
+  return mediaType === 'application/json';
+}
+
+function constantTimeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function extractProxyAuthToken(req) {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+    if (match) return match[1];
+  }
+  const apiKey = req.headers['x-api-key'];
+  if (typeof apiKey === 'string' && apiKey.trim()) return apiKey.trim();
+  return '';
+}
+
 async function handleRequest(req, res, opts, log) {
+  if (req.headers.origin !== undefined) {
+    sendAnthropicError(res, 403, 'invalid_request_error', 'OpenBridge: cross-origin requests are not allowed');
+    return;
+  }
+  if (!isLoopbackHostHeader(req.headers.host)) {
+    sendAnthropicError(res, 403, 'invalid_request_error', 'OpenBridge: forbidden Host header');
+    return;
+  }
   const { fetchImpl, catalog } = opts;
   const url = new URL(req.url, 'http://127.0.0.1');
   const scopedPath = parseScopedPath(url.pathname);
@@ -2379,6 +2432,14 @@ async function handleRequest(req, res, opts, log) {
   }
 
   if (req.method === 'POST' && url.pathname === '/v1/messages/count_tokens') {
+    if (opts.authToken && !constantTimeEqual(extractProxyAuthToken(req), opts.authToken)) {
+      sendAnthropicError(res, 401, 'authentication_error', 'OpenBridge: missing or invalid authentication token');
+      return;
+    }
+    if (!isJsonContentType(req.headers['content-type'])) {
+      sendAnthropicError(res, 415, 'invalid_request_error', 'OpenBridge: Content-Type must be application/json');
+      return;
+    }
     try {
       const raw = await readBody(req, opts.maxBodyBytes);
       const body = safeParseJson(raw);
@@ -2409,6 +2470,15 @@ async function handleRequest(req, res, opts, log) {
 
   if (req.method !== 'POST' || url.pathname !== '/v1/messages') {
     sendAnthropicError(res, 404, 'not_found_error', `OpenBridge: unknown endpoint ${req.method} ${url.pathname}`);
+    return;
+  }
+
+  if (opts.authToken && !constantTimeEqual(extractProxyAuthToken(req), opts.authToken)) {
+    sendAnthropicError(res, 401, 'authentication_error', 'OpenBridge: missing or invalid authentication token');
+    return;
+  }
+  if (!isJsonContentType(req.headers['content-type'])) {
+    sendAnthropicError(res, 415, 'invalid_request_error', 'OpenBridge: Content-Type must be application/json');
     return;
   }
 
@@ -4636,6 +4706,7 @@ export function startProxy(opts) {
     resumeSessionId: opts?.resumeSessionId || opts?.sessionId || null,
     resumeMode: Boolean(opts?.resumeMode),
     lockModel: Boolean(opts?.lockModel),
+    authToken: typeof opts?.authToken === 'string' && opts.authToken ? opts.authToken : null,
     invalidProviders,
     recordStat,
     contextTracker,

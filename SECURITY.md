@@ -61,12 +61,17 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
 - **Provider responses are untrusted.** Text, tool arguments, and streaming
   frames are parsed defensively. Tool-call JSON is repaired before it reaches
   Claude Code; malformed input must produce an error, not code execution.
-- **The local loopback proxy has no separate authentication layer.** It binds
-  only to `127.0.0.1` and lives only for the child process; OpenBridge passes a
-  local placeholder token to Claude Code, but other local processes running as
-  the same user could still reach the loopback port, just as they could reach
-  any loopback service. Do not expose the port through a tunnel or reverse
-  proxy.
+- **The local loopback proxy enforces a per-launch token plus `Host`/`Origin`/`Content-Type` checks.**
+  It binds only to `127.0.0.1` and lives only for the child process. On each
+  CLI launch, OpenBridge generates a 256-bit random token, passes it to
+  `claude` via `ANTHROPIC_AUTH_TOKEN`, and requires it (constant-time via
+  `Authorization: Bearer` or `x-api-key`) before reading request bodies on
+  `/v1/messages` and `/v1/messages/count_tokens`. Requests carrying an `Origin`
+  header or a non-loopback `Host` header are rejected with `403`, and non-JSON
+  `Content-Type` values on those POST endpoints are rejected with `415`.
+  `/healthz`, `/v1/models`, and `/openbridge/context` remain unauthenticated on
+  loopback (still subject to `Host`/`Origin` checks). Do not expose the port
+  through a tunnel or reverse proxy.
 - **The MCP tool bridge is loopback-only and metadata-scoped.** Its in-process
   HTTP server binds `127.0.0.1` for the life of the proxy, publishes only the
   Claude Code tools declared for the active turn, never executes a tool itself,
