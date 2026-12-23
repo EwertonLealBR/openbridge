@@ -5105,15 +5105,31 @@ async function ensureStateDirAsync(dir) {
 }
 
 const stateCache = new Map();
-const cacheHit = (f, st) => { const c = stateCache.get(f); return c && Date.now() - c.at < 5000 && c.mtimeMs === st.mtimeMs && c.ctimeMs === st.ctimeMs && c.size === st.size ? c.data : null; };
-const cacheSet = (f, st, data) => st && data ? stateCache.set(f, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, data, at: Date.now() }) : stateCache.delete(f);
+function sameStateVersion(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+}
+
+function cacheHit(file, stat) {
+  const cached = stateCache.get(file);
+  return cached && Date.now() - cached.at < 5000 && sameStateVersion(cached.stat, stat) ? cached.data : null;
+}
+
+function cacheSet(file, stat, data, before = stat) {
+  // A concurrent rename can make the post-read stat describe a different snapshot.
+  if (!data || !sameStateVersion(before, stat)) return stateCache.delete(file);
+  stateCache.set(file, { stat, data, at: Date.now() });
+}
 
 export function readOpenbridgeState({ homedir, env = process.env, platform = process.platform } = {}) {
   const file = openbridgeStatePath({ homedir, env, platform });
-  try { const hit = cacheHit(file, statSync(file)); if (hit) return hit; } catch { stateCache.delete(file); return null; }
+  let before;
+  try { before = statSync(file); } catch { stateCache.delete(file); return null; }
+  const hit = cacheHit(file, before);
+  if (hit) return hit;
   const raw = readJsonFile(file);
   const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-  try { cacheSet(file, data ? statSync(file) : null, data); } catch { stateCache.delete(file); }
+  try { cacheSet(file, data ? statSync(file) : null, data, before); } catch { stateCache.delete(file); }
   return data;
 }
 
@@ -5366,14 +5382,15 @@ export async function readSessionModelAsync(sessionId, opts = {}) {
   const sid = String(sessionId || '').trim();
   if (!sid) return null;
   const file = openbridgeStatePath(opts);
-  let state;
-  try { state = cacheHit(file, await statAsync(file)); } catch { stateCache.delete(file); return null; }
+  let before;
+  try { before = await statAsync(file); } catch { stateCache.delete(file); return null; }
+  let state = cacheHit(file, before);
   if (!state) {
     for (let i = 0; i < 4 && !state; i++) {
       try { const raw = JSON.parse(stripUtf8Bom(await readFileAsync(file, 'utf8'))); state = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null; }
       catch (err) { if (err?.code === 'ENOENT' || i === 3) break; await new Promise((r) => setTimeout(r, 10)); }
     }
-    try { cacheSet(file, state ? await statAsync(file) : null, state); } catch { stateCache.delete(file); }
+    try { cacheSet(file, state ? await statAsync(file) : null, state, before); } catch { stateCache.delete(file); }
   }
   const entry = state?.sessions?.[sid];
   const model = entry ? normalizeServedModel(typeof entry === 'string' ? entry : entry.model) : null;

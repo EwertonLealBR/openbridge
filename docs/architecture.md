@@ -232,7 +232,10 @@ another session's pin. Missing or ambiguous identity is likewise ephemeral
 (`null`), so unrelated requests never share a saved pin. The session lookup on
 the request path uses an async state read with a 5-second stat-validated cache
 (and immediate post-write updates); other processes' writes invalidate it via
-file metadata changes.
+file metadata changes. Sync and async readers cache a snapshot only when the
+file identity, size and timestamps match before and after reading. A read
+overlapping a replacement can still see the previous pin, but the next lookup
+does not reuse it under the replacement's metadata.
 
 A `/model` pick is stored in:
 
