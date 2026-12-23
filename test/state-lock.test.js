@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { rememberSessionModelAsync, updateOpenbridgeState } from '../src/opencode.js';
+import { readSessionModel, readSessionModelAsync, rememberSessionModelAsync, updateOpenbridgeState } from '../src/opencode.js';
 
 async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), 'ob-state-lock-'));
@@ -58,6 +58,35 @@ test('sync reclaim removes an abandoned empty lock and cleans up after writing',
   assert.equal(updateOpenbridgeState(() => ({ saved: true }), { env }), true);
   assert.deepEqual(await readdir(dir), ['state.json']);
 });
+
+for (const [mode, read, nextRead] of [
+  ['sync', readSessionModel, readSessionModelAsync],
+  ['async', readSessionModelAsync, readSessionModel],
+]) {
+  test(`${mode} state read does not cache old pins under a replacement file's metadata`, async (t) => {
+    const { env, dir } = await fixture(t);
+    const file = join(dir, 'state.json');
+    const old = JSON.stringify({ sessions: { tab: 'google/old' } });
+    await writeFile(file, old);
+    await writeFile(file + '.tmp', JSON.stringify({ sessions: { tab: 'google/replacement' } }));
+
+    // Simulate another process committing after the bytes were read, before cache insertion.
+    const parse = JSON.parse;
+    let replaced = false;
+    t.mock.method(JSON, 'parse', (text, reviver) => {
+      const data = parse(text, reviver);
+      if (!replaced && text === old) {
+        renameSync(file + '.tmp', file);
+        replaced = true;
+      }
+      return data;
+    });
+
+    await read('tab', { env });
+    assert.ok(replaced);
+    assert.equal((await nextRead('tab', { env })).model, 'claude-code/google/replacement');
+  });
+}
 
 test('sync and async writers preserve all session pins and unrelated state', async (t) => {
   const { env, dir } = await fixture(t);
