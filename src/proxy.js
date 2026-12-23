@@ -1032,14 +1032,30 @@ export function bridgeNonStreamIntoSse(openaiResp, requestedModel, writeEvent, r
 // SSE helpers
 // ---------------------------------------------------------------------------
 
+function normalizeSseLines(text) {
+  return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text;
+}
+
+// A bare CR ends a line immediately. If the LF arrives in a later read,
+// consume it as part of the same ending, even across empty decoder output.
+function createSseLineNormalizer() {
+  let previousCR = false;
+  return (text) => {
+    if (!text) return '';
+    if (previousCR && text.startsWith('\n')) text = text.slice(1);
+    previousCR = text.endsWith('\r');
+    return normalizeSseLines(text);
+  };
+}
+
 /** Parse a raw SSE document into [{event, data}] (data JSON-parsed when possible). */
 export function parseSseEvents(rawText) {
   const events = [];
-  for (const block of String(rawText).split(/\r?\n\r?\n/)) {
+  for (const block of normalizeSseLines(String(rawText)).split('\n\n')) {
     if (!block.trim()) continue;
     let eventName = null;
     const dataLines = [];
-    for (const line of block.split(/\r?\n/)) {
+    for (const line of block.split('\n')) {
       if (line.startsWith('event:')) eventName = line.slice(6).trim();
       else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
     }
@@ -1516,6 +1532,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
   const drain = async () => {
     if (typeof writeEvent.drain === 'function') await writeEvent.drain(signal);
   };
+  const normalize = createSseLineNormalizer();
   let lineBuf = '';
   let dataLines = [];
   let done = false;
@@ -1540,8 +1557,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
     sink.handleDelta(chunk);
   };
 
-  const handleLine = (rawLine) => {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+  const handleLine = (line) => {
     if (line === '') {
       dispatch();
       return;
@@ -1563,7 +1579,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
     while (!done && !aborted) {
       const { done: readerDone, value } = await reader.read();
       if (readerDone) break;
-      lineBuf += decoder.decode(value, { stream: true });
+      lineBuf += normalize(decoder.decode(value, { stream: true }));
       consumeLines();
       await drain();
     }
@@ -1572,7 +1588,7 @@ export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = 
     if (aborted) return { complete: false, aborted: true };
     // Flush the decoder and the final line even when the upstream omitted the
     // trailing newline / blank separator on its last SSE frame.
-    lineBuf += decoder.decode();
+    lineBuf += normalize(decoder.decode());
     consumeLines();
     if (lineBuf.length) {
       handleLine(lineBuf);
@@ -1851,7 +1867,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   const sseDecoder = new TextDecoder();
   const jsonDecoder = new TextDecoder();
   let sseRemainder = '';
-  let previousCR = false;
+  const normalize = createSseLineNormalizer();
   let sawStart = false;
   let sawStop = false;
   let failed = false;
@@ -1882,11 +1898,8 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     }
   };
   const observeSse = (text) => {
-    // Normalize only the observer's copy. A CRLF may straddle two reads.
-    if (!text) return;
-    if (previousCR && text.startsWith('\n')) text = text.slice(1);
-    previousCR = text.endsWith('\r');
-    const normalized = text.replace(/\r\n?/g, '\n');
+    // Normalize only the observer's copy.
+    const normalized = normalize(text);
     sseRemainder += normalized;
     if (!normalized.includes('\n')) return;
     const end = sseRemainder.lastIndexOf('\n\n');
