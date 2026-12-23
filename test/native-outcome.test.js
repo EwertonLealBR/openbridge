@@ -11,16 +11,17 @@ const delta = 'event: message_delta\ndata: {"type":"message_delta","delta":{"sto
 const stop = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
 const error = 'event: error\ndata: {"type":"error","error":{"message":"ação"}}\n\n';
 
-async function relay(t, text, { broken = false, missing = false } = {}) {
+async function relay(t, text, { broken = false, missing = false, background = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'ob-native-'));
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 3 }));
   const stateEnv = { XDG_CACHE_HOME: dir };
   const pins = [];
   let requests = 0;
-  const modelId = 'claude-sonnet-4-5';
+  const modelId = background ? 'claude-haiku-4-5' : 'claude-sonnet-4-5';
   const proxy = await startProxy({
     providers: new Map([['mock', { baseUrl: 'http://mock.test', token: 'test', compat: 'anthropic' }]]),
     defaultRoute: { provider: 'mock', modelId: 'default' },
+    haikuRoute: { provider: 'mock', modelId: 'claude-haiku-4-5' },
     models: [{ id: 'mock/' + modelId, provider: 'mock', modelId }],
     fetchImpl: async (url) => {
       assert.equal(url, 'http://mock.test/messages');
@@ -47,7 +48,7 @@ async function relay(t, text, { broken = false, missing = false } = {}) {
         stream: true, max_tokens: 32, metadata: { session_id: 'test-native' },
         model: 'claude-code/mock/' + modelId,
         messages: [{ role: 'user', content: 'hi' }],
-        tools: [{ name: 'echo', input_schema: { type: 'object' } }],
+        tools: background ? [] : [{ name: 'echo', input_schema: { type: 'object' } }],
       }),
     });
     assert.equal(response.status, missing ? 502 : 200);
@@ -83,6 +84,13 @@ for (const [name, tail, broken = false] of [
   test('native SSE: ' + name + ' counts one failure, keeps usage and skips pinning', async (t) => {
     const result = await relay(t, start + delta + tail, { broken });
     assert.deepEqual(result, { pins: [], attempts: 1, ok: 0, errors: 1, input: 9, output: 4 });
+  });
+}
+
+for (const [label, tail, ok] of [['complete', stop, 1], ['error', error + stop, 0]]) {
+  test('native background SSE: ' + label + ' retains usage without pinning the helper', async (t) => {
+    const result = await relay(t, start + delta + tail, { background: true });
+    assert.deepEqual(result, { pins: [], attempts: 1, ok, errors: 1 - ok, input: 9, output: 4 });
   });
 }
 
