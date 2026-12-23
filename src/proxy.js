@@ -3047,6 +3047,7 @@ async function attemptRoute({
     if (served?.aborted) {
       return downstreamSignal?.aborted ? downstreamAborted() : { ok: false, status: 504, type: 'api_error', message: 'OpenBridge: upstream timed out while streaming' };
     }
+    if (served?.ok === false) return served;
     if (served && served.truncated) {
       if (downstreamSignal?.aborted) return downstreamAborted();
       if (served.buffered || isBackground) {
@@ -3970,35 +3971,48 @@ async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEven
     if (typeof writeEvent.drain === 'function') await writeEvent.drain(signal);
   };
 
-  if (wantsStream && bufferForBackground) {
-    // Background helpers get the whole answer at once, never a prefix.
+  // A committed SSE response can finish with an error. Do not let its HTTP
+  // 200 count as a successful attempt or persist the selected model.
+  const failStream = async (message, started = false) => {
+    if (!res.headersSent) res.writeHead(200, SSE_HDR);
+    if (started) {
+      writeEvent('error', { type: 'error', error: { type: 'api_error', message } });
+      writeEvent('message_stop', { type: 'message_stop' });
+    } else {
+      writeSseError(writeEvent, message, resolveModel());
+    }
+    await drain();
+    await endResponse(res);
+    return { ok: false, status: 502, type: 'api_error', headersSent: true };
+  };
+
+  if (wantsStream && (bufferForBackground || !isSse || !up.body)) {
+    // Background helpers and JSON fallbacks get the whole answer at once.
     let raw;
     try {
       raw = await up.text();
-    } catch (err) {
+    } catch {
       if (aborted()) return { aborted: true, truncated: false };
-      throw err;
+      const message = 'OpenBridge: failed to read upstream response';
+      // A background transport failure still has an uncommitted HTTP response.
+      if (bufferForBackground) return { ok: false, status: 502, type: 'api_error', message };
+      return failStream(message);
     }
     if (aborted()) return { aborted: true, truncated: false };
-    if (isSse && !sseSawTerminal(raw)) return { truncated: true, buffered: true };
     let json = null;
-    let streamErr = null;
     try {
       json = isSse ? collectSseToOpenai(raw) : safeParseJson(raw);
     } catch (err) {
-      streamErr = err;
+      return failStream(`Upstream stream error: ${err.message}`);
     }
-    if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
-    let meta = null;
+    // An explicit error at EOF must win over recovery for a missing [DONE].
+    if (isSse && !sseSawTerminal(raw)) return { truncated: true, buffered: true };
+    if (json?.error || !json?.choices?.[0]?.message) {
+      return failStream('OpenBridge: upstream returned no valid chat completion');
+    }
+    if (sanitizeThink) json = sanitizeOpenaiLike(json);
     res.writeHead(200, SSE_HDR);
-    if (streamErr) {
-      writeSseError(writeEvent, `Upstream stream error: ${streamErr.message}`);
-    } else if (json) {
-      meta = bridgeNonStreamIntoSse(json, resolveModel(json.model), writeEvent, requestBody);
-    } else {
-      writeEvent('error', { type: 'error', error: { type: 'api_error', message: 'OpenBridge: background lane returned a non-JSON response' } });
-      writeEvent('message_stop', { type: 'message_stop' });
-    }
+    const meta = bridgeNonStreamIntoSse(json, resolveModel(json.model), writeEvent, requestBody);
     await drain();
     await endResponse(res);
     return { truncated: false, ...meta };
@@ -4007,29 +4021,16 @@ async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEven
   if (wantsStream) {
     res.writeHead(200, SSE_HDR);
     try {
-      if (isSse && up.body) {
-        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, resolveModel, liveTools: true });
-        if (bridged.aborted) return { aborted: true, truncated: false };
-        if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
-        await drain();
-        await endResponse(res);
-        return { truncated: false, usage: bridged.usage, estimatedInput: bridged.estimatedInput, estimatedOutput: bridged.estimatedOutput };
-      }
-      let json = safeParseJson(await up.text());
-      if (aborted()) return { aborted: true, truncated: false };
-      if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
-      const meta = json ? bridgeNonStreamIntoSse(json, resolveModel(json.model), writeEvent, requestBody) : null;
+      const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, resolveModel, liveTools: true });
+      if (bridged.aborted) return { aborted: true, truncated: false };
+      if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
       await drain();
       await endResponse(res);
-      return { truncated: false, ...meta };
+      return { truncated: false, usage: bridged.usage, estimatedInput: bridged.estimatedInput, estimatedOutput: bridged.estimatedOutput };
     } catch (err) {
       if (aborted()) return { aborted: true, truncated: false };
       log(`[openbridge] free-lane stream bridge failed: ${err.message}`);
-      writeEvent('error', { type: 'error', error: { type: 'api_error', message: `Upstream stream error: ${err.message}` } });
-      writeEvent('message_stop', { type: 'message_stop' });
-      await drain();
-      await endResponse(res);
-      return { truncated: false };
+      return failStream(`Upstream stream error: ${err.message}`, true);
     }
   }
 

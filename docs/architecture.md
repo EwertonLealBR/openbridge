@@ -398,6 +398,12 @@ Two failure modes are handled explicitly:
   tools, emits the buffered text and retries through `serveChat` at the next
   consecutive index. It surfaces an error if that recovery also fails.
 
+For translated streams, the HTTP status can already be 200 when an error
+arrives. A provider error, a failed body read or an invalid JSON fallback
+ends the stream with an error and counts as a failed attempt (502 internally).
+It cannot save a session selection. An explicit error at EOF takes precedence
+over retrying a buffered answer that lacks a terminal frame.
+
 The MCP bridge scopes `tools/list` to `ai.opencode/sessionID` in request
 metadata. Clients omitting that key see tools only when one turn is attached.
 Reusing a session ID retires the old registration; its detach callback cannot
