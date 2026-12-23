@@ -1836,6 +1836,10 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     } catch { /* already closed */ }
     return { ok: false, downstreamAborted: true };
   }
+  if (!up.body) {
+    timeout.settled();
+    return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: missing native response body' };
+  }
   const resHeaders = { connection: 'keep-alive', ...collectSafeRelayHeaders(up.headers) };
   const upType = up.headers.get('content-type');
   if (upType) resHeaders['content-type'] = upType;
@@ -1847,6 +1851,10 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
   const sseDecoder = new TextDecoder();
   const jsonDecoder = new TextDecoder();
   let sseRemainder = '';
+  let previousCR = false;
+  let sawStart = false;
+  let sawStop = false;
+  let failed = false;
   let jsonText = '';
   let capturedUsage = null;
   const mergeCapturedUsage = (update) => {
@@ -1857,29 +1865,34 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     }
     capturedUsage = next;
   };
-  const captureSseUsage = (text) => {
-    sseRemainder += text;
-    const blocks = sseRemainder.split(/\r?\n\r?\n/);
-    sseRemainder = blocks.pop() || '';
-    for (const block of blocks) {
-      const data = block.split(/\r?\n/)
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).trimStart())
-        .join('\n')
-        .trim();
-      if (!data || data === '[DONE]') continue;
-      try {
-        const event = JSON.parse(data);
-        if (event?.type === 'message_start' && event.message?.usage && typeof event.message.usage === 'object') {
-          mergeCapturedUsage(event.message.usage);
-        }
-        if (event?.usage && typeof event.usage === 'object') {
-          mergeCapturedUsage(event.usage);
-        }
-      } catch {
-        /* ignore non-JSON SSE data */
+  const observeFrames = (raw, terminated) => {
+    for (const { event, data } of parseSseEvents(raw)) {
+      // An error is final for accounting, even if followed by message_stop.
+      if (event === 'error' || data?.type === 'error' || data?.error) failed = true;
+      if (data?.type === 'message_start') {
+        if (sawStart || (event && event !== 'message_start')) failed = true;
+        sawStart = true;
+        mergeCapturedUsage(data.message?.usage);
       }
+      if (data?.type === 'message_stop') {
+        if (!terminated || !sawStart || sawStop || (event && event !== 'message_stop')) failed = true;
+        sawStop = true;
+      }
+      mergeCapturedUsage(data?.usage);
     }
+  };
+  const observeSse = (text) => {
+    // Normalize only the observer's copy. A CRLF may straddle two reads.
+    if (!text) return;
+    if (previousCR && text.startsWith('\n')) text = text.slice(1);
+    previousCR = text.endsWith('\r');
+    const normalized = text.replace(/\r\n?/g, '\n');
+    sseRemainder += normalized;
+    if (!normalized.includes('\n')) return;
+    const end = sseRemainder.lastIndexOf('\n\n');
+    if (end < 0) return;
+    observeFrames(sseRemainder.slice(0, end), true);
+    sseRemainder = sseRemainder.slice(end + 2);
   };
   const cancelReader = () => {
     if (cancelled) return;
@@ -1896,7 +1909,7 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       const { done: rDone, value } = await reader.read();
       if (rDone || timeout.signal.aborted) break;
       progress?.(value);
-      if (isSseResponse) captureSseUsage(sseDecoder.decode(value, { stream: true }));
+      if (isSseResponse) observeSse(sseDecoder.decode(value, { stream: true }));
       else if (jsonText.length < 2_000_000) jsonText += jsonDecoder.decode(value, { stream: true });
       if (!res.destroyed) {
         const ok = res.write(value);
@@ -1906,15 +1919,13 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
       }
     }
     if (isSseResponse) {
-      const tail = sseDecoder.decode();
-      if (tail) captureSseUsage(tail);
-      if (sseRemainder.trim()) {
-        const trailing = sseRemainder;
-        sseRemainder = '';
-        captureSseUsage(`${trailing}\n\n`);
-      }
+      observeSse(sseDecoder.decode());
+      // Keep reported counts from an unterminated final line. EOF cannot
+      // supply the blank line required to dispatch a message_stop.
+      if (sseRemainder) observeFrames(sseRemainder, false);
     }
   } catch (err) {
+    failed = true;
     if (downstreamSignal?.aborted) cancelReader();
     else log(`[openbridge] passthrough stream error: ${err.message}`);
   } finally {
@@ -1923,7 +1934,10 @@ async function relayAnthropicNative({ body, targetModel, baseUrl, token, req, re
     if (!res.writableEnded && !res.destroyed) res.end();
   }
   if (downstreamSignal?.aborted) return { ok: false, downstreamAborted: true };
-  if (timeout.signal.aborted) return { ok: false, status: 504, type: 'api_error', message: 'OpenBridge: upstream timed out' };
+  if (timeout.signal.aborted) return { ok: false, status: 504, type: 'api_error', message: 'OpenBridge: upstream timed out', usage: capturedUsage };
+  if (failed || (isSseResponse && !sawStop)) {
+    return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: native response failed or ended early', usage: capturedUsage };
+  }
   if (!capturedUsage && jsonText) {
     try {
       const parsed = JSON.parse(jsonText + jsonDecoder.decode());
@@ -4460,8 +4474,10 @@ async function handleMessages(req, res, opts, log) {
     try {
       opts.recordStat?.({ provider: current.provider, modelId: current.modelId, ok: Boolean(outcome?.ok), status: outcome?.ok ? 200 : (outcome?.status || 502), latencyMs: Date.now() - attemptStart, free: routeIsFreeOpencode(current.provider, current.modelId, provider), inputTokens: outcome?.usage?.input_tokens || 0, outputTokens: outcome?.usage?.output_tokens || 0, cacheReadTokens: outcome?.usage?.cache_read_input_tokens || 0, cacheWriteTokens: outcome?.usage?.cache_creation_input_tokens || 0, estimatedInput: Boolean(outcome?.estimatedInput), estimatedOutput: Boolean(outcome?.estimatedOutput), authFailure: Boolean(outcome?.authFailure), failover: attempt > 0, failoverReason: attempt > 0 ? failoverReason : null });
     } catch { /* stats must never break request handling */ }
-    if (outcome && outcome.ok) {
-      clearInvalidRoute(invalidProviders, current.provider, current.modelId, { providerObj: provider });
+    if (outcome?.ok) clearInvalidRoute(invalidProviders, current.provider, current.modelId, { providerObj: provider });
+    // A native stream can report real usage before failing. Keep that
+    // context visible without treating the route as successful.
+    if (outcome?.ok || (res.headersSent && outcome?.usage)) {
       try {
         const modelInfo = await resolveContextForModel(opts, current.provider, current.modelId);
         opts.contextTracker?.updateAfterResponse(contextTabToken, {
@@ -4478,6 +4494,8 @@ async function handleMessages(req, res, opts, log) {
       } catch {
         /* context tracking must never fail a request */
       }
+    }
+    if (outcome?.ok) {
       // Heal a stale per-session pin (e.g. an old opencode-go haiku entry)
       // only after the failover route actually served the answer.
       await persistSuccessfulRoute();

@@ -407,6 +407,12 @@ ends the stream with an error and counts as a failed attempt (502 internally).
 It cannot save a session selection. An explicit error at EOF takes precedence
 over retrying a buffered answer that lacks a terminal frame.
 
+Native Anthropic SSE is relayed byte for byte. For accounting, the relay
+expects a complete `message_start` followed by a complete `message_stop`.
+An error event, a failed read or a missing terminal frame counts as a failed
+attempt even if HTTP 200 was already sent. The relay keeps usage observed
+before failure, skips session pinning and never retries a committed response.
+
 The MCP bridge scopes `tools/list` to `ai.opencode/sessionID` in request
 metadata. Clients omitting that key see tools only when one turn is attached.
 Reusing a session ID retires the old registration; its detach callback cannot
