@@ -855,6 +855,11 @@ function isCompleteJsonText(raw) {
   }
 }
 
+function upstreamModel(value) {
+  const model = typeof value === 'string' ? value.trim() : '';
+  return model === 'unknown' ? '' : model;
+}
+
 /** Translate an OpenAI chat-completion JSON response into an Anthropic message. */
 export function openaiToAnthropic(resp, servedModel, requestBody) {
   const choice = resp?.choices?.[0] || {};
@@ -1169,7 +1174,7 @@ function appendToolField(current, part) {
   return !part || part === current ? current : current + part;
 }
 
-export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody, defaultModel = 'unknown', liveTools = false } = {}) {
+export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requestBody, defaultModel = 'unknown', liveTools = false, resolveModel = (value) => value } = {}) {
   // DSML framing tags are stripped from every lane; reasoning wrappers keep
   // their explicit opt-in (sanitizeThink).
   const stripper = sanitizeThink ? createThinkStripper() : createDsmlStripper();
@@ -1188,6 +1193,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
   const toolBlocks = new Map(); // OpenAI tool index -> Anthropic tool block state
   let lastTool = null;
 
+  let reportedModel;
   const ensureStarted = (model) => {
     if (started) return;
     started = true;
@@ -1197,7 +1203,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
         id: msgId,
         type: 'message',
         role: 'assistant',
-        model: model || defaultModel || 'unknown',
+        model: resolveModel(model || reportedModel) || defaultModel || 'unknown',
         content: [],
         stop_reason: null,
         stop_sequence: null,
@@ -1320,6 +1326,8 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
 
   return {
     handleDelta(chunk) {
+      // Some gateways report the model only on a role or metadata frame.
+      if (!started) reportedModel = upstreamModel(chunk?.model) || reportedModel;
       usage = mergeUsage(usage, chunk?.usage);
       const choice = chunk?.choices?.[0];
       if (!choice) return;
@@ -1334,7 +1342,7 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
             : '';
       const toolCalls = delta.tool_calls || choice.message?.tool_calls;
       if (content || toolCalls) {
-        ensureStarted(chunk.model);
+        ensureStarted();
         if (content) {
           appendText(stripper.push(content));
         }
@@ -1483,8 +1491,8 @@ export function createAnthropicSseSink(writeEvent, { sanitizeThink = false, requ
 }
 
 /** Consume an OpenAI SSE response body and emit Anthropic SSE events. */
-export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null, model = 'unknown', liveTools = false } = {}) {
-  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody, defaultModel: model, liveTools });
+export async function bridgeOpenaiStreamToAnthropic(readable, writeEvent, log = () => {}, { sanitizeThink = false, requireFinish = false, requestBody, signal = null, model = 'unknown', liveTools = false, resolveModel } = {}) {
+  const sink = createAnthropicSseSink(writeEvent, { sanitizeThink, requestBody, defaultModel: model, liveTools, resolveModel });
   const reader = readable.getReader();
   const decoder = new TextDecoder();
   let aborted = false;
@@ -2531,7 +2539,7 @@ export function collectSseToOpenai(rawText) {
     const d = ev.data;
     if (!d || typeof d !== 'object') continue;
     if (d.error) throw new Error(d.error.message || 'upstream stream error');
-    if (typeof d.model === 'string') model = d.model;
+    model = upstreamModel(d.model) || model;
     usage = mergeUsage(usage, d.usage);
     for (const choice of d.choices || []) {
       if (choice.finish_reason) finish = choice.finish_reason;
@@ -2997,6 +3005,12 @@ async function attemptRoute({
     };
   }
 
+  // Keep the client alias for an echoed model and the route label on failover.
+  const resolveModel = (reported) => {
+    const actual = upstreamModel(reported);
+    return matchesRequestedRoute && actual && actual !== target ? actual : servingModel;
+  };
+
   if (openaiBody.stream) {
     let served;
     let response = up;
@@ -3016,7 +3030,7 @@ async function attemptRoute({
         res,
         up: response,
         requestBody: body,
-        requestedModel: servingModel,
+        resolveModel,
         writeEvent,
         log,
         wantsStream: true,
@@ -3062,7 +3076,7 @@ async function attemptRoute({
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
   if (beforeResponse) await beforeResponse();
-  const anth = openaiToAnthropic(json, servingModel, body);
+  const anth = openaiToAnthropic(json, resolveModel(json.model), body);
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(anth));
   return { ok: true, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
@@ -3947,7 +3961,7 @@ async function recoverTruncatedStream({ res, body, route, opts, log, writeEvent,
  * background/alias helpers must never receive a truncated fragment.
  * Returns `{ truncated, nextIndex, usage }` when a foreground stream ended early.
  */
-async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false, signal = null, downstreamSignal = null }) {
+async function writeLaneResponse({ res, up, requestBody, resolveModel, writeEvent, log, wantsStream, sanitizeThink = false, bufferForBackground = false, signal = null, downstreamSignal = null }) {
   const ctype = (up.headers && typeof up.headers.get === 'function' ? up.headers.get('content-type') : '') || '';
   const isSse = /text\/event-stream/i.test(ctype);
   const aborted = () => Boolean(signal?.aborted || downstreamSignal?.aborted);
@@ -3979,7 +3993,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     if (streamErr) {
       writeSseError(writeEvent, `Upstream stream error: ${streamErr.message}`);
     } else if (json) {
-      meta = bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody);
+      meta = bridgeNonStreamIntoSse(json, resolveModel(json.model), writeEvent, requestBody);
     } else {
       writeEvent('error', { type: 'error', error: { type: 'api_error', message: 'OpenBridge: background lane returned a non-JSON response' } });
       writeEvent('message_stop', { type: 'message_stop' });
@@ -3993,7 +4007,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     res.writeHead(200, SSE_HDR);
     try {
       if (isSse && up.body) {
-        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, model: requestedModel, liveTools: true });
+        const bridged = await bridgeOpenaiStreamToAnthropic(up.body, writeEvent, log, { sanitizeThink, requireFinish: true, requestBody, signal, resolveModel, liveTools: true });
         if (bridged.aborted) return { aborted: true, truncated: false };
         if (bridged.complete === false) return { truncated: true, nextIndex: bridged.nextIndex, usage: bridged.usage };
         await drain();
@@ -4003,7 +4017,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
       let json = safeParseJson(await up.text());
       if (aborted()) return { aborted: true, truncated: false };
       if (json && sanitizeThink) json = sanitizeOpenaiLike(json);
-      const meta = json ? bridgeNonStreamIntoSse(json, requestedModel, writeEvent, requestBody) : null;
+      const meta = json ? bridgeNonStreamIntoSse(json, resolveModel(json.model), writeEvent, requestBody) : null;
       await drain();
       await endResponse(res);
       return { truncated: false, ...meta };
@@ -4040,7 +4054,7 @@ async function writeLaneResponse({ res, up, requestBody, requestedModel, writeEv
     sendAnthropicError(res, 502, 'api_error', 'OpenBridge: free lane returned a non-JSON response');
     return { truncated: false };
   }
-  const anth = openaiToAnthropic(json, requestedModel, requestBody);
+  const anth = openaiToAnthropic(json, resolveModel(json.model), requestBody);
   res.writeHead(200, JSON_HDR);
   res.end(JSON.stringify(anth));
   return { truncated: false, usage: anth.usage, estimatedInput: tokenCount(json.usage?.prompt_tokens) === undefined, estimatedOutput: tokenCount(json.usage?.completion_tokens) === undefined };
