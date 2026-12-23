@@ -289,10 +289,10 @@ test('serve lane streams narration live but keeps <openbridge_tool_call> tags ou
   assert.equal(events.at(-1).event, 'message_stop');
 });
 
-test('three simultaneous serve-lane streams stay isolated (no cross-tab blocking or bleed)', async (t) => {
-  const tags = ['alpha', 'beta', 'gamma'];
-  const sessions = tags.map((tag, index) => [
-    `ses_${index + 1}`,
+const SIMULTANEOUS_TAGS = ['alpha', 'beta', 'gamma'];
+const SIMULTANEOUS_PLANS = Object.fromEntries(
+  SIMULTANEOUS_TAGS.map((tag) => [
+    tag,
     {
       polls: [
         [{ type: 'assistant', id: `msg_${tag}`, time: { created: 1 }, content: [{ type: 'text', text: `${tag} part one. ` }] }],
@@ -302,19 +302,74 @@ test('three simultaneous serve-lane streams stay isolated (no cross-tab blocking
         ],
       ],
     },
-  ]);
+  ]),
+);
+
+function promptTagFromBody(body) {
+  const content = Array.isArray(body?.messages) ? body.messages.at(-1)?.content : '';
+  return typeof content === 'string' ? content : '';
+}
+
+async function runSimultaneousTagSimulation(t, { requestOrder = SIMULTANEOUS_TAGS, holdAlphaUntilOthers = false } = {}) {
+  let created = 0;
+  const state = new Map();
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const method = init.method || 'GET';
+    if (u.pathname === '/api/session' && method === 'POST') {
+      created += 1;
+      const id = `ses_${created}`;
+      state.set(id, { polls: 0, plan: null });
+      return jsonResponse({ data: { id } });
+    }
+    const m = /^\/api\/session\/([^/]+)(\/.*)?$/.exec(u.pathname);
+    if (!m || !state.has(m[1])) return jsonResponse({}, 404);
+    const st = state.get(m[1]);
+    const rest = m[2] || '';
+    if (rest === '/model' || rest === '/permission') return jsonResponse({ data: rest === '/permission' ? [] : {} });
+    if (rest === '/prompt' && method === 'POST') {
+      let payload = {};
+      try { payload = JSON.parse(init.body || '{}'); } catch { /* malformed body */ }
+      const text = typeof payload?.text === 'string' ? payload.text : '';
+      const tag = SIMULTANEOUS_TAGS.find((candidate) => text.includes(candidate));
+      if (!tag) return jsonResponse({ error: 'no fake plan tag in prompt' }, 400);
+      st.plan = SIMULTANEOUS_PLANS[tag];
+      return jsonResponse({ data: { id: 'msg_1' } });
+    }
+    if (rest === '/message' && method === 'GET') {
+      if (!st.plan) return jsonResponse({ error: 'fake session has no assigned plan' }, 500);
+      st.polls += 1;
+      const frame = st.plan.polls[Math.min(st.polls - 1, st.plan.polls.length - 1)];
+      return jsonResponse({ data: frame });
+    }
+    if (method === 'DELETE') return jsonResponse({});
+    return jsonResponse({}, 404);
+  };
+  const otherTagsStarted = new Set();
+  let releaseAlpha;
+  const twoOthersStarted = new Promise((resolve) => { releaseAlpha = resolve; });
   const proxy = await startProxy({
     providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'tok', compat: 'openai', integrationID: 'opencode' }]]),
     defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
     models: [{ id: 'opencode/iceman-free', provider: 'opencode', modelId: 'iceman-free', free: true }],
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
-    chatImpl: (args) => serveChat({ ...args, pollMs: 5, timeoutMs: 5000 }),
-    fetchImpl: makeServeFetch({ sessions }),
+    chatImpl: (args) => {
+      if (holdAlphaUntilOthers) {
+        const tag = promptTagFromBody(args.body);
+        if (tag === 'alpha') {
+          return twoOthersStarted.then(() => serveChat({ ...args, pollMs: 5, timeoutMs: 5000 }));
+        }
+        otherTagsStarted.add(tag);
+        if (otherTagsStarted.size >= 2) releaseAlpha();
+      }
+      return serveChat({ ...args, pollMs: 5, timeoutMs: 5000 });
+    },
+    fetchImpl,
   });
   t.after(() => proxy.close());
 
   const results = await Promise.all(
-    tags.map((tag) =>
+    requestOrder.map((tag) =>
       request(proxy.port, {
         body: {
           model: 'claude-code/opencode/iceman-free',
@@ -332,10 +387,22 @@ test('three simultaneous serve-lane streams stay isolated (no cross-tab blocking
       .map((e) => e.data.delta.text)
       .join('');
     assert.match(text, new RegExp(`^${tag} part one\\. ${tag} part two\\.$`));
-    for (const other of tags.filter((x) => x !== tag)) {
+    for (const other of SIMULTANEOUS_TAGS.filter((x) => x !== tag)) {
       assert.ok(!text.includes(other), `${tag} response must not contain ${other} output`);
     }
   }
+}
+
+test('three simultaneous serve-lane streams stay isolated (no cross-tab blocking or bleed)', async (t) => {
+  await runSimultaneousTagSimulation(t);
+});
+
+test('three simultaneous serve-lane streams stay isolated when request and session order differ', async (t) => {
+  await runSimultaneousTagSimulation(t, { holdAlphaUntilOthers: true });
+  await runSimultaneousTagSimulation(t, {
+    requestOrder: [...SIMULTANEOUS_TAGS].reverse(),
+    holdAlphaUntilOthers: true,
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -913,13 +980,14 @@ test('direct OpenAI streaming emits complete tool_use blocks live before finish 
   assert.equal(events.at(-1).event, 'message_stop');
 });
 
-test('concurrent 3-model simulation: live deltas, tool_use and isolated output for iceman/savant/deepseek', async (t) => {
-  const models = ['iceman-free', 'subq-savant-1.4-free', 'deepseek-v4.1-flash'];
-  const plans = {
-    ses_1: { chunks: ['Iceman narration one. ', 'Iceman narration two. ', '<openbridge_tool_call>{"name":"Bash","input":{"command":"ls"}}</openbridge_tool_call>'] },
-    ses_2: { chunks: ['Savant narration one. ', 'Savant narration two. ', 'Savant final answer.'] },
-    ses_3: { chunks: ['DeepSeek start. ', `DeepSeek ${DSML_CLOSE} continues. `, 'DeepSeek final answer.'] },
-  };
+const THREE_MODEL_IDS = ['iceman-free', 'subq-savant-1.4-free', 'deepseek-v4.1-flash'];
+const THREE_MODEL_PLANS = {
+  'iceman-free': { chunks: ['Iceman narration one. ', 'Iceman narration two. ', '<openbridge_tool_call>{"name":"Bash","input":{"command":"ls"}}</openbridge_tool_call>'] },
+  'subq-savant-1.4-free': { chunks: ['Savant narration one. ', 'Savant narration two. ', 'Savant final answer.'] },
+  'deepseek-v4.1-flash': { chunks: ['DeepSeek start. ', `DeepSeek ${DSML_CLOSE} continues. `, 'DeepSeek final answer.'] },
+};
+
+async function runThreeModelSimulation(t, { requestOrder = THREE_MODEL_IDS, holdIcemanUntilOthers = false } = {}) {
   let seq = 0;
   const state = new Map();
   const fetchImpl = async (url, init = {}) => {
@@ -928,16 +996,26 @@ test('concurrent 3-model simulation: live deltas, tool_use and isolated output f
     if (u.pathname === '/api/session' && method === 'POST') {
       seq += 1;
       const id = `ses_${seq}`;
-      state.set(id, { polls: 0, plan: plans[id] });
+      state.set(id, { polls: 0, plan: null });
       return jsonResponse({ data: { id } });
     }
     const m = /^\/api\/session\/([^/]+)(\/.*)?$/.exec(u.pathname);
     if (!m || !state.has(m[1])) return jsonResponse({}, 404);
     const st = state.get(m[1]);
     const rest = m[2] || '';
-    if (rest === '/model' || rest === '/prompt') return jsonResponse({ data: {} });
+    if (rest === '/model' && method === 'POST') {
+      let payload = {};
+      try { payload = JSON.parse(init.body || '{}'); } catch { /* malformed body */ }
+      const modelId = payload?.model?.id;
+      const plan = THREE_MODEL_PLANS[modelId];
+      if (!plan) return jsonResponse({ error: `no fake plan for model ${String(modelId)}` }, 400);
+      st.plan = plan;
+      return jsonResponse({ data: {} });
+    }
+    if (rest === '/prompt' && method === 'POST') return jsonResponse({ data: {} });
     if (rest === '/permission') return jsonResponse({ data: [] });
     if (rest === '/message' && method === 'GET') {
+      if (!st.plan) return jsonResponse({ error: 'fake session has no assigned plan' }, 500);
       st.polls += 1;
       const step = Math.min(st.polls, st.plan.chunks.length);
       const text = st.plan.chunks.slice(0, step).join('');
@@ -948,19 +1026,31 @@ test('concurrent 3-model simulation: live deltas, tool_use and isolated output f
     if (method === 'DELETE') return jsonResponse({});
     return jsonResponse({}, 404);
   };
+  const otherModelsStarted = new Set();
+  let releaseIceman;
+  const twoOthersStarted = new Promise((resolve) => { releaseIceman = resolve; });
   const proxy = await startProxy({
     providers: new Map([['opencode', { baseUrl: 'https://opencode.ai/zen/v1', token: 'tok', compat: 'openai', integrationID: 'opencode' }]]),
     defaultRoute: { provider: 'opencode', modelId: 'iceman-free' },
-    models: models.map((id) => ({ id: `opencode/${id}`, provider: 'opencode', modelId: id, free: true })),
+    models: THREE_MODEL_IDS.map((id) => ({ id: `opencode/${id}`, provider: 'opencode', modelId: id, free: true })),
     ensureServe: async () => ({ url: 'http://serve.test', password: 'pw' }),
-    chatImpl: (args) => serveChat({ ...args, pollMs: 5, timeoutMs: 8000 }),
+    chatImpl: (args) => {
+      if (holdIcemanUntilOthers) {
+        if (args.modelId === 'iceman-free') {
+          return twoOthersStarted.then(() => serveChat({ ...args, pollMs: 5, timeoutMs: 8000 }));
+        }
+        otherModelsStarted.add(args.modelId);
+        if (otherModelsStarted.size >= 2) releaseIceman();
+      }
+      return serveChat({ ...args, pollMs: 5, timeoutMs: 8000 });
+    },
     fetchImpl,
   });
   t.after(() => proxy.close());
 
   const tools = [{ name: 'Bash', description: 'Run a command', input_schema: { type: 'object', properties: { command: { type: 'string' } } } }];
   const responses = await Promise.all(
-    models.map((model) =>
+    requestOrder.map((model) =>
       request(proxy.port, {
         body: {
           model: `claude-code/opencode/${model}`,
@@ -986,6 +1076,10 @@ test('concurrent 3-model simulation: live deltas, tool_use and isolated output f
     assert.ok(md.data.usage.output_tokens > 0, `${model}: output tokens present`);
     assert.ok(!text.includes('DSML') && !text.includes('openbridge_tool_call'), `${model}: no markup leak`);
   }
+  return summaries;
+}
+
+function assertThreeModelIsolation(summaries) {
   assert.match(summaries['iceman-free'].text, /Iceman narration one\. Iceman narration two\./);
   assert.ok(!summaries['iceman-free'].text.includes('Savant'));
   assert.equal(summaries['iceman-free'].tools[0], 'Bash');
@@ -996,6 +1090,18 @@ test('concurrent 3-model simulation: live deltas, tool_use and isolated output f
   assert.match(summaries['deepseek-v4.1-flash'].text, /DeepSeek start\. DeepSeek  continues\. DeepSeek final answer\./);
   assert.ok(!summaries['deepseek-v4.1-flash'].text.includes('Savant'));
   assert.ok(!summaries['deepseek-v4.1-flash'].text.includes('Iceman'));
+}
+
+test('concurrent 3-model simulation: live deltas, tool_use and isolated output for iceman/savant/deepseek', async (t) => {
+  assertThreeModelIsolation(await runThreeModelSimulation(t));
+});
+
+test('concurrent 3-model simulation stays isolated when request and session order differ', async (t) => {
+  assertThreeModelIsolation(await runThreeModelSimulation(t, { holdIcemanUntilOthers: true }));
+  assertThreeModelIsolation(await runThreeModelSimulation(t, {
+    requestOrder: [...THREE_MODEL_IDS].reverse(),
+    holdIcemanUntilOthers: true,
+  }));
 });
 
 // ---------------------------------------------------------------------------
