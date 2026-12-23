@@ -5121,8 +5121,15 @@ test('recovery failure returns an error outcome, records an error stat, and neve
   assert.ok(events.some((e) => e.event === 'error'), 'truncation failure is surfaced as an SSE error');
   assert.equal(remembered.length, 0, 'no session pin is persisted or healed after a failed recovery');
 
-  await new Promise((r) => setTimeout(r, 300));
-  const stats = readStats({ env });
+  // Stats are batched on a 200ms flush timer and persisted through the async
+  // state lock, so a fixed sleep races the write on a loaded runner. Wait for
+  // the recorded attempt instead of assuming a delay.
+  const deadline = Date.now() + 10_000;
+  let stats = readStats({ env });
+  while (stats.totals.attempts < 1 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 50));
+    stats = readStats({ env });
+  }
   assert.equal(stats.totals.attempts, 1);
   assert.equal(stats.totals.ok, 0);
   assert.equal(stats.totals.errors, 1);

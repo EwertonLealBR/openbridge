@@ -128,8 +128,10 @@ test('--list --favorites exits non-zero and explains when no favorite matches', 
       () => execFileAsync(process.execPath, [CLI, '--list', '--favorites'], { cwd: home, env }),
       (err) => {
         assert.equal(err.code, 1);
-        assert.match(err.stdout, /Models \(0 favorite across providers\):/);
-        assert.match(err.stderr, /No favorite models match/i);
+        // Assert stderr first: if the CLI crashed before printing, this shows
+        // the actual reason instead of an opaque empty-stdout mismatch.
+        assert.match(err.stderr, /No favorite models match/i, `stderr: ${err.stderr}\nstdout: ${err.stdout}`);
+        assert.match(err.stdout, /Models \(0 favorite across providers\):/, `stdout was empty or unexpected; stderr: ${err.stderr}`);
         return true;
       },
     );
