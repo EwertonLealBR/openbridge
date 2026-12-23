@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseSseEvents, startProxy } from '../src/proxy.js';
+import { bridgeOpenaiStreamToAnthropic, parseSseEvents, startProxy } from '../src/proxy.js';
 import { readStats } from '../src/opencode.js';
 
 const prefix = 'data: {"choices":[{"index":0,"delta":{"content":"ação"}}]}\n\n';
@@ -58,10 +58,31 @@ async function run(t, background, data, type = 'text/event-stream', expectedStat
   return { events, pins, attempts, ok, errors };
 }
 
+test('split CRLF keeps multi-line data together and bare CR dispatches before the next read', async () => {
+  const chunks = ['data: {"choices":\r', '', '\ndata: [{"delta":{"content":"ação"}}]}\r\r', 'data: [DONE]\r\r'];
+  const encoder = new TextEncoder();
+  let text = '';
+  const beforeRead = [];
+  const body = new ReadableStream({
+    pull(controller) {
+      beforeRead.push(text);
+      if (chunks.length) controller.enqueue(encoder.encode(chunks.shift()));
+      else controller.close();
+    },
+  }, { highWaterMark: 0 });
+  const result = await bridgeOpenaiStreamToAnthropic(body, (_, data) => {
+    text += data.delta?.text ?? '';
+  }, undefined, { requireFinish: true });
+  assert.equal(beforeRead[3], 'ação');
+  assert.equal(text, 'ação');
+  assert.equal(result.complete, true);
+});
+
 for (const background of [false, true]) {
   const lane = background ? 'background' : 'foreground';
   for (const [name, data, type] of [
     ['SSE', prefix + finish + done],
+    ['CR-only SSE', (prefix + finish + done).replaceAll('\n', '\r')],
     ['JSON', '{"choices":[{"message":{"content":"ação"},"finish_reason":"stop"}]}', 'application/json'],
   ]) {
     test(lane + ': a complete ' + name + ' answer records one success', async (t) => {
@@ -74,6 +95,7 @@ for (const background of [false, true]) {
 
   for (const [name, data, type, status] of [
     ['error followed by DONE', prefix + error + done],
+    ['CR-only error followed by DONE', (prefix + error + done).replaceAll('\n', '\r')],
     ['error at EOF', prefix + error],
     ['failed read', new ReadableStream({ start(c) { c.error(new Error('broken body')); } }), 'text/event-stream', background ? 502 : 200],
     ['invalid JSON', 'not json', 'application/json'],
