@@ -300,8 +300,9 @@ turn the status line shows Claude Code's stdin `current_usage` /
 baseline. Claude Code's built-in `/context` denominator remains launch-frozen;
 use `openbridge -m <provider>/<model> claude --resume <session-id>` (flags
 before `claude`) to start a fresh process with the new model's window and
-preserved history. Upstream limitations are tracked in issues #180 (frozen
-`/context` on `/model`) and #181 (`/clear` baseline).
+preserved history. The frozen built-in `/context` on `/model` (#180) and the
+`/clear` local baseline (#181) are Claude Code upstream behaviors; OpenBridge
+reports the live window and baseline accurately in the statusLine.
 
 The same file stores `favorites: [{ provider, modelId, addedAt, note? }]`
 (deduplicated case-insensitively, capped at 50). Favorite writes use the shared
