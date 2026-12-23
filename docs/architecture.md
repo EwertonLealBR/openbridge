@@ -365,6 +365,12 @@ Translated chat-completions streams request `stream_options.include_usage`.
 If a provider returns HTTP 400 or 422 and names that option in a validation
 error, the proxy retries once without the option before writing any events.
 
+Live and buffered SSE readers accept LF, CRLF and bare CR line endings. A CR
+ends the line immediately, and a following LF in the next chunk does not
+create a blank line. This keeps multi-line data together and lets both paths
+recognize terminal markers and provider errors. Native passthrough forwards
+the original bytes unchanged.
+
 Foreground text streams immediately. `message_start` uses the counts available
 at that point, estimating missing input from the request and starting missing
 output at zero. The proxy keeps the latest reported value for each count,
