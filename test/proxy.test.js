@@ -7198,6 +7198,38 @@ test('serve lane streaming: fast 401 fails over before keepalive headers are com
   assert.equal(text, 'fast failover');
 });
 
+for (const mode of ['JSON', 'buffered SSE', 'live SSE']) {
+  test(`direct ${mode} reports an upstream model substitution`, async (t) => {
+    const proxy = await startProxy({
+      baseUrl: 'https://upstream.test/v1',
+      model: 'deployment',
+      token: crypto.randomUUID(),
+      fetchImpl: async () => {
+        if (mode === 'JSON') {
+          return jsonReply({
+            model: 'snapshot',
+            choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+          });
+        }
+        const raw = sse({ model: 'deployment', choices: [{ delta: { role: 'assistant' } }] })
+          + sse({ model: 'snapshot', choices: [] })
+          + sse({ model: 'unknown', choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] })
+          + sse({ model: 'final-snapshot', choices: [] })
+          + sse('[DONE]');
+        return new Response(raw, { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    t.after(() => proxy.close());
+    const body = fullAnthropicBody({ stream: mode !== 'JSON' });
+    const res = await request(proxy.port, {
+      body: mode === 'buffered SSE' ? { ...body, tools: undefined, tool_choice: undefined } : body,
+    });
+    assert.equal(res.status, 200, res.raw);
+    const message = mode === 'JSON' ? res.json() : parseSseEvents(res.raw)[0].data.message;
+    assert.equal(message.model, mode === 'buffered SSE' ? 'final-snapshot' : 'snapshot');
+  });
+}
+
 test('message.model labels the active serving route across direct JSON, buffered SSE, and live stream failover', async () => {
   const streamChunk = (delta, finish = null) =>
     `data: ${JSON.stringify({ id: 'cc', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;

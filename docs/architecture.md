@@ -131,6 +131,12 @@ request to an OpenAI-compatible chat-completions request:
 - **Responses.** Non-streaming upstream responses are converted to Anthropic
   JSON; streaming responses are converted to Anthropic SSE. A complete stream
   always ends with `message_stop`, including the final content delta.
+  Direct OpenAI responses keep the client alias if the upstream echoes the
+  target model or omits it. If the upstream reports a different model,
+  `message.model` names that model. Buffered responses use the last reported
+  model. Live streams use the last model seen before or on the frame that
+  triggers `message_start`; later frames cannot change a sent event.
+  On failover the active route label takes precedence.
 
 ### Upstream selection
 
