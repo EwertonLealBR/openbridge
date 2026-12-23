@@ -3087,7 +3087,8 @@ async function attemptRoute({
  * Preference order: the session's own active model, the requested tier, the
  * configured haiku route, the launch default. Never prefers opencode-go when
  * the active session runs on another usable provider, and never picks a
- * provider whose credential already failed in this process.
+ * provider whose credential or model-specific route has failed within the
+ * invalidation TTL (60 seconds by default).
  */
 export const AUTH_INVALIDATION_TTL_MS = 60_000;
 

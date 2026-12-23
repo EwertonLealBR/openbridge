@@ -96,10 +96,12 @@ win — but if the provider still rejects the request:
 3. Start on a different provider while you fix it:
    `openbridge --provider <name> claude`.
 
-During a session, a 401/403 is handled silently: the proxy marks that provider
-invalid for the rest of the process, fails over to a working route, and rewrites
-the session pin to the route that actually answered. Background failures never
-print over the Claude Code screen.
+During a session, a 401/403 is handled silently: the proxy invalidates the
+affected credential- or model-scoped route for a short TTL (60 seconds by
+default), fails over to a working route, and rewrites the session pin to the
+route that actually answered. A successful response clears the invalidation
+early; otherwise the route becomes retryable after the TTL expires. Background
+failures never print over the Claude Code screen.
 
 If a stale pin still points at the dead provider after a restart, one successful
 failover heals it. To clear all pins manually:

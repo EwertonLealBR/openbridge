@@ -121,7 +121,7 @@ through a provider env var such as `OPENROUTER_API_KEY`.
 | **Zero-config start** | Reads your active OpenCode credentials (live service/DB over stale `auth.json`), `opencode.json[c]` and the live OpenCode service catalog. Nothing to paste. |
 | **Live `/model` switching** | The live chat-capable catalog — names and presence from `/api/model` — is served to Claude Code. |
 | **Per-session memory** | A fresh session starts on your default; resuming a bridged session restores its own last pick. |
-| **Silent failover** | A 401/403 marks that provider invalid for the process, reroutes, and heals the session pin. |
+| **Silent failover** | A 401/403 invalidates the affected credential- or model-scoped route for a short TTL (60 seconds by default); the proxy reroutes to a working route, and a successful response or TTL expiry clears the invalidation and heals the session pin. |
 | **Truncation recovery** | A foreground stream that dies mid-answer retries through a local `opencode serve` session. OpenCode-managed providers (`opencode`, `console-*`, entitled `opencode-go`) always run through that local runtime. |
 | **Serve-lane continuity & tools** | OpenCode-managed models receive the full multi-turn transcript, system instructions, and Claude Code tool definitions, and return native tool calls. Long prompts keep the newest user turn and reminders, and stalled runs fail cleanly with a non-retryable error instead of hanging. |
 | **Local by construction** | Binds `127.0.0.1` on an OS-assigned port and lives only as long as the child process. |
