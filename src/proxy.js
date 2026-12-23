@@ -3076,6 +3076,9 @@ async function attemptRoute({
   if (!json) {
     return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned a non-JSON response' };
   }
+  if (json?.error || !json?.choices?.[0]?.message) {
+    return { ok: false, status: 502, type: 'api_error', message: 'OpenBridge: upstream returned no valid chat completion' };
+  }
   if (beforeResponse) await beforeResponse();
   const anth = openaiToAnthropic(json, resolveModel(json.model), body);
   res.writeHead(200, JSON_HDR);
