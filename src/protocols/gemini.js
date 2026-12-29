@@ -268,6 +268,16 @@ export function geminiResponseToCanonical(resp = {}) {
   });
 }
 
+function geminiUsageMetadata(usage) {
+  return {
+    promptTokenCount: promptTokens(usage),
+    candidatesTokenCount: usage.outputTokens,
+    totalTokenCount: promptTokens(usage) + usage.outputTokens,
+    ...(usage.cacheReadTokens ? { cachedContentTokenCount: usage.cacheReadTokens } : {}),
+    ...(usage.reasoningTokens ? { thoughtsTokenCount: usage.reasoningTokens } : {}),
+  };
+}
+
 /** Convert a CanonicalResponse into a Gemini `generateContent` JSON response. */
 export function canonicalToGeminiResponse(resp, servedModel = null) {
   const parts = [];
@@ -300,13 +310,7 @@ export function canonicalToGeminiResponse(resp, servedModel = null) {
         finishReason: toGeminiFinishReason(resp.stopReason),
       },
     ],
-    usageMetadata: {
-      promptTokenCount: promptTokens(usage),
-      candidatesTokenCount: usage.outputTokens,
-      totalTokenCount: promptTokens(usage) + usage.outputTokens,
-      ...(usage.cacheReadTokens ? { cachedContentTokenCount: usage.cacheReadTokens } : {}),
-      ...(usage.reasoningTokens ? { thoughtsTokenCount: usage.reasoningTokens } : {}),
-    },
+    usageMetadata: geminiUsageMetadata(usage),
     ...(servedModel || resp.model ? { modelVersion: servedModel || resp.model } : {}),
   };
 }
@@ -328,13 +332,7 @@ export function createGeminiStreamEmitter(writeChunk, { model = 'unknown' } = {}
       ],
       ...(model ? { modelVersion: model } : {}),
     };
-    if (usage) {
-      body.usageMetadata = {
-        promptTokenCount: promptTokens(usage),
-        candidatesTokenCount: usage.outputTokens,
-        totalTokenCount: promptTokens(usage) + usage.outputTokens,
-      };
-    }
+    if (usage) body.usageMetadata = geminiUsageMetadata(usage);
     writeChunk(formatNamedSse(null, body));
   };
 

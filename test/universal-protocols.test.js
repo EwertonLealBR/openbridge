@@ -367,6 +367,19 @@ test('streamed prompt totals include cache tokens even when usage arrives at don
   assert.equal(usageStream(createGeminiStreamEmitter).at(-1).usageMetadata.totalTokenCount, 16807);
 });
 
+test('Gemini streams preserve cached and reasoning token counts like JSON responses', () => {
+  const usage = { inputTokens: 20, cacheReadTokens: 80, outputTokens: 12, reasoningTokens: 5 };
+  const chunks = [];
+  const { emit } = createGeminiStreamEmitter(chunk => chunks.push(chunk));
+  emit({ type: 'usage', usage });
+  emit({ type: 'done', stopReason: 'end_turn' });
+
+  const final = JSON.parse(chunks.at(-1).slice('data: '.length));
+  assert.deepEqual(final.usageMetadata, canonicalToGeminiResponse({ usage }).usageMetadata);
+  assert.equal(final.usageMetadata.cachedContentTokenCount, 80);
+  assert.equal(final.usageMetadata.thoughtsTokenCount, 5);
+});
+
 test('Messages streams keep separate input and cache counts at start or at completion', () => {
   const early = usageStream(createAnthropicStreamEmitter, true);
   assert.equal(early[0].message.usage.cache_read_input_tokens, 16000);
