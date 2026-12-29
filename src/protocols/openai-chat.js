@@ -144,18 +144,17 @@ export function canonicalToOpenaiChatRequest(req, { model = null } = {}) {
 
   for (const msg of folded) {
     if (msg.role === 'system') continue;
-    const textParts = [];
-    const imageParts = [];
+    const contentParts = [];
     const toolCalls = [];
     const toolResults = [];
     let reasoning = '';
 
     for (const part of msg.content || []) {
-      if (part.type === 'text') textParts.push(part.text || '');
+      if (part.type === 'text') contentParts.push({ type: 'text', text: part.text || '' });
       else if (part.type === 'thinking') reasoning += part.text || '';
       else if (part.type === 'image') {
         const url = part.url || (part.data ? `data:${part.mediaType || 'image/png'};base64,${part.data}` : '');
-        if (url) imageParts.push({ type: 'image_url', image_url: { url } });
+        if (url) contentParts.push({ type: 'image_url', image_url: { url } });
       } else if (part.type === 'tool_use') {
         toolCalls.push({
           id: normalizeToolCallId(part.id, 'openai-chat', toolCalls.length),
@@ -176,26 +175,19 @@ export function canonicalToOpenaiChatRequest(req, { model = null } = {}) {
 
     if (toolResults.length) {
       messages.push(...toolResults);
-      if (textParts.length || imageParts.length) {
-        messages.push({
-          role: 'user',
-          content: imageParts.length
-            ? [{ type: 'text', text: textParts.join('\n') }, ...imageParts]
-            : textParts.join('\n'),
-        });
-      }
-      continue;
+      if (!contentParts.length) continue;
     }
 
-    if (msg.role === 'assistant') {
-      const m = { role: 'assistant', content: textParts.join('') || (toolCalls.length ? null : '') };
+    if (msg.role === 'assistant' && !toolResults.length) {
+      const text = contentParts.map((part) => part.text).join('');
+      const m = { role: 'assistant', content: text || (toolCalls.length ? null : '') };
       if (reasoning) m.reasoning_content = reasoning;
       if (toolCalls.length) m.tool_calls = toolCalls;
       messages.push(m);
     } else {
-      const content = imageParts.length
-        ? [...(textParts.length ? [{ type: 'text', text: textParts.join('\n') }] : []), ...imageParts]
-        : textParts.join('\n');
+      const content = contentParts.some((part) => part.type === 'image_url')
+        ? contentParts
+        : contentParts.map((part) => part.text).join('\n');
       messages.push({ role: 'user', content });
     }
   }

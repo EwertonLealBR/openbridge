@@ -636,6 +636,8 @@ client ──► ingress route ──► canonical request ──► backend ─
 - **`src/protocols/`** has one adapter per wire format: Anthropic Messages, OpenAI
   Chat, OpenAI Responses and Gemini. Each converts to and from one internal
   request and event shape, so a new format needs one adapter, not one per pair.
+  When forwarding a multimodal user message to OpenAI Chat, the adapter keeps
+  text and images in input order, including after a tool result.
   The internal usage counts separate uncached input, cache reads and cache
   writes. Messages exposes those separately; OpenAI and Gemini prompt totals
   include all three, even when a CLI reports usage only at the end of a stream.
