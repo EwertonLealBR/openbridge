@@ -180,6 +180,49 @@ test('round-trip preserves system, text, tool_use, and tool_result across all 4 
   assert.equal(asAnth.tools[0].name, 'get_weather');
 });
 
+test('OpenAI Chat keeps image labels beside their images in Responses input', () => {
+  const req = openaiResponsesToCanonical({
+    input: [{
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'Before:' },
+        { type: 'input_image', image_url: 'https://example.com/before.png' },
+        { type: 'input_text', text: 'After:' },
+        { type: 'input_image', image_url: 'data:image/png;base64,YWZ0ZXI=' },
+      ],
+    }],
+  });
+  assert.deepEqual(canonicalToOpenaiChatRequest(req).messages[0].content, [
+    { type: 'text', text: 'Before:' },
+    { type: 'image_url', image_url: { url: 'https://example.com/before.png' } },
+    { type: 'text', text: 'After:' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,YWZ0ZXI=' } },
+  ]);
+});
+
+test('OpenAI Chat preserves image order after tool results and joins text-only parts', () => {
+  const req = anthropicToCanonical({
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }] },
+      { role: 'assistant', content: [{ type: 'tool_use', name: 'lookup', id: 'call_1', input: {} }] },
+      { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'call_1', content: 'ok' },
+        { type: 'image', source: { type: 'url', url: 'https://example.com/result.png' } },
+        { type: 'text', text: 'Describe this image.' },
+      ] },
+    ],
+  });
+  const { messages } = canonicalToOpenaiChatRequest(req);
+  assert.equal(messages[0].content, 'one\ntwo');
+  assert.deepEqual(messages.slice(2), [
+    { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+    { role: 'user', content: [
+      { type: 'image_url', image_url: { url: 'https://example.com/result.png' } },
+      { type: 'text', text: 'Describe this image.' },
+    ] },
+  ]);
+});
+
 test('Gemini reserves explicit result IDs before matching other results by name', () => {
   const req = geminiToCanonical({
     contents: [
