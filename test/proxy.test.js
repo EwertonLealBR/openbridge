@@ -516,6 +516,39 @@ test('anthropicToOpenai: full conversation translation (system, image, tool_use,
   assert.equal(tool.content, '18C and sunny');
 });
 
+test('anthropicToOpenai: preserves interleaved user text and images, including after a tool result', () => {
+  const content = [
+    { type: 'text', text: 'Before:' },
+    { type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } },
+    { type: 'text', text: 'After:' },
+    { type: 'image', source: { type: 'url', url: 'https://example.com/b.png' } },
+  ];
+  const expected = [
+    { type: 'text', text: 'Before:' },
+    { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+    { type: 'text', text: 'After:' },
+    { type: 'image_url', image_url: { url: 'https://example.com/b.png' } },
+  ];
+  const out = anthropicToOpenai({
+    messages: [
+      { role: 'user', content },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 't1', name: 'read', input: {} }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }, ...content] },
+    ],
+  });
+  assert.deepEqual(out.messages[0].content, expected);
+  assert.deepEqual(out.messages.slice(2), [
+    { role: 'tool', tool_call_id: 't1', content: 'ok' },
+    { role: 'user', content: expected },
+  ]);
+});
+
+test('anthropicToOpenai: joins text-only blocks with blank lines', () => {
+  const content = [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }];
+  const out = anthropicToOpenai({ messages: [{ role: 'user', content }] });
+  assert.equal(out.messages[0].content, 'one\n\ntwo');
+});
+
 test('anthropicToOpenai: model tier mapping and preserved thinking blocks', () => {
   // haiku-tier request -> haiku model
   const haiku = anthropicToOpenai(fullAnthropicBody({ model: 'claude-haiku-4-5-20251001' }), {
