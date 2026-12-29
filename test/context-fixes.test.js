@@ -1,3 +1,4 @@
+import { render } from '../bin/statusline.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -66,6 +67,14 @@ const openaiHandler = (counter) => (req, res) => {
     }));
   });
 };
+
+
+test('status line promotes rounded token counts to the next unit', () => {
+  assert.equal(render({ used: 999500 }), 'unknown · 1m/unknown');
+  assert.equal(render({ used: 999000 }), 'unknown · 999k/unknown');
+  assert.equal(render({ used: 999999999 }), 'unknown · 1b/unknown');
+  assert.equal(render({ used: 999990000 }), 'unknown · 999.99m/unknown');
+});
 
 test('statusLine uses stdin current_usage/total_input_tokens before first turn and catches errors cleanly', async (t) => {
   const token = generateTabToken();
