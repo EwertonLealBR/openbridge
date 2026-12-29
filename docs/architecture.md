@@ -52,6 +52,7 @@ and no API keys are copied or rewritten.
 | `src/ui.js` | Animated preflight, provider pills, summary panel, color-depth detection, `-p`/non-TTY degradation. |
 | `src/banner.js` | Startup wordmark and bridge-arch banner rendering, ANSI color/depth handling, and non-TTY, CI and narrow-terminal fallbacks. |
 | `src/redact.js` | Masks URL credentials and key-like tokens in logs, error responses and `openbridge doctor` output, and bounds upstream error text. |
+| `src/request-trace.js` | Builds the `--log-requests` entry for one request from a fixed list of fields and appends it to a JSON Lines file. |
 | `src/version.js` | Reads the package version once, for the CLI and UI. |
 
 ## Startup sequence
@@ -519,7 +520,13 @@ suggesting Go unless the workspace is entitled.
 - OpenBridge is not in `claude -p` print mode; `NO_COLOR`/`OPENBRIDGE_NO_UI=1`
   disable all ANSI output.
 - Once the interactive TUI owns the terminal, the proxy is put in quiet mode so
-  no background log line can corrupt the screen.
+  no background log line can corrupt the screen. `setQuiet(true)` silences both
+  the `logger` and the `warn` callback of `startProxy`; a one-time warning held
+  back this way is given after `setQuiet(false)`. With `--verbose` the CLI does
+  not enable quiet mode.
+- `--log-requests` writes to a file, never to the terminal, and works with or
+  without `--verbose`. Library users pass `onRequestTrace` to `startProxy` and
+  get the same entries as objects.
 - `--verbose` writes routing and translation logs to stderr, never stdout. Log
   lines are redacted by `src/redact.js` first.
 - `-p`/non-TTY mode prints a one-time authentication hint instead of animation.

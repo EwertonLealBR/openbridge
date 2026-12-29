@@ -349,6 +349,8 @@ Claude Code.
 | `--favorites` | With `--list`, show only favorite/pinned models (exits non-zero when none match) |
 | `--refresh` | Force-refresh the live OpenCode catalog (and `opencode models --refresh` when offline fallback is used) |
 | `--verbose` | Log routing and translation to stderr (never stdout) |
+| `--log-requests` | Append one JSON line per request to a local file: route, attempts, timings and token counts, never prompts or headers ([format](docs/troubleshooting.md#request-log)) |
+| `--log-file <path>` | Write the request log to `<path>` (implies `--log-requests`) |
 | `-h, --help` | Help |
 | `-v, --version` | Version |
 
@@ -576,6 +578,7 @@ and defaults to 3. The script rejects unknown options before launching clients.
 | `OPENCODE_SERVICE_JSON` | Explicit path to the running OpenCode service descriptor (`service.json`; highest precedence) |
 | `OPENCODE_CONFIG_CONTENT` | Inline OpenCode config JSON passed to `opencode serve`; the serve tool bridge merges its MCP server and agent into it and never replaces your value. A value that is not a JSON object disables the bridge for that run, and the prompt-tag tool fallback applies |
 | `OPENCODE_PATH` | Explicit path to the `opencode` executable for the `opencode` client harness |
+| `OPENBRIDGE_LOG_REQUESTS` | Set to `1` for the same effect as `--log-requests` |
 | `OPENBRIDGE_NO_UI=1`, `NO_COLOR` | Disable the animated preflight / ANSI colors |
 | `OPENBRIDGE_COLOR_DEPTH` | Force ANSI color depth: `4` (16-color), `8` (256-color), or `24` (TrueColor); aliases `16`, `256`, `truecolor`; ignored when `NO_COLOR` is set |
 | `CLAUDE_PATH` | Explicit path to the `claude` executable |
@@ -808,6 +811,7 @@ src/serve-tool-bridge.js MCP tool bridge for opencode serve models
 src/spawn.js             safe cross-platform spawning
 src/banner.js            startup wordmark/arch banner and ANSI fallbacks
 src/redact.js            credential masking for logs, errors and doctor output
+src/request-trace.js     opt-in JSON Lines request log (--log-requests)
 src/version.js           single package-version read
 test/*.test.js           dependency-free node:test suites
 docs/                    installation, architecture, troubleshooting, verification

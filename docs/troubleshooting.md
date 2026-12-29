@@ -476,6 +476,64 @@ openbridge doctor
 openbridge doctor --json
 ```
 
+## Request log
+
+When a request goes to the wrong model, fails over or is slow, turn on the
+request log:
+
+```bash
+openbridge --log-requests claude                 # ~/.cache/openbridge/requests.jsonl
+openbridge --log-file ./trace.jsonl claude       # or choose the file
+```
+
+`OPENBRIDGE_LOG_REQUESTS=1` does the same as `--log-requests`. The path is
+printed before the client starts. Each request appends one JSON line (shown here
+over several lines):
+
+```json
+{
+  "time": "2026-12-28T09:15:02.114Z",
+  "request_id": "obreq_4f0c1a5be0f24f7c9d3f0e6a1b2c3d4e",
+  "method": "POST",
+  "path": "/v1/messages",
+  "status": 200,
+  "outcome": "ok",
+  "duration_ms": 2140,
+  "request_bytes": 48211,
+  "response_bytes": 3920,
+  "provider": "nvidia",
+  "model": "glm-5.3",
+  "attempts": [
+    { "provider": "openrouter", "model": "glm-5.3", "status": 401, "duration_ms": 310, "retries": [] },
+    { "provider": "nvidia", "model": "glm-5.3", "status": 200, "duration_ms": 1822, "retries": [] }
+  ],
+  "failovers": [
+    { "from": "openrouter/glm-5.3", "to": "nvidia/glm-5.3", "reason": "credentials_rejected" }
+  ],
+  "usage": { "input_tokens": 11802, "output_tokens": 640, "cache_read_tokens": 0, "cache_write_tokens": 0, "estimated": false }
+}
+```
+
+- `outcome` is `ok`, `error` or `client_closed`. A stream can fail after its
+  `200` was sent, so read it together with `status`.
+- `path` keeps only the names of known endpoints. Everything else in it, such as
+  a model id or a session token, is written as `***` or left out.
+- `provider` and `model` are the route of the last attempt, and `null` when the
+  request was refused before one was made or needs no provider, such as the
+  model list. A name that does not look like an id is written as `***`.
+- The `status` of an attempt is `null` when the client left before it ended, and
+  `502` when the provider could not be reached or its stream failed.
+- `retries` names a second try inside one attempt: `stream_usage_rejected`,
+  `effort_rejected`, `serve_restarted` or `stream_truncated` (answered again
+  through `opencode serve`).
+- `failovers[].reason` is `credentials_rejected` or `model_missing`.
+- `usage` is `null` when there are no token counts. `estimated` means that
+  OpenBridge counted some of the tokens itself.
+- Health checks and status line polls are left out.
+
+Prompts, answers, tool data, headers, query strings and upstream error text are
+never written. The file is only appended to, so delete it when you are done.
+
 ## Collecting a useful bug report
 
 Please include:
@@ -488,6 +546,7 @@ opencode --version
 claude --version
 openbridge --list
 openbridge --verbose claude   # reproduce, then copy the stderr lines
+openbridge --log-requests claude   # reproduce, then attach the matching request log lines
 ```
 
 Redact API keys, tokens, email addresses, and full home-directory paths. Never

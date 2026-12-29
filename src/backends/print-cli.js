@@ -199,7 +199,7 @@ function runCli({ binary, args, stdin, cwd, env, signal, timeoutMs, id, spawnImp
 /** Use the installed client's own login. Credentials never enter an HTTP request here. */
 export async function invokePrintBackend({
   request, modelId, signal, binary, id, env, timeoutMs = 600000, spawnImpl = spawnSafe,
-  effortLevels = null, learned = new Map(),
+  effortLevels = null, learned = new Map(), onRetry = () => {},
 }) {
   signal?.throwIfAborted();
   const tools = request.toolChoice?.type === 'none' ? [] : request.tools || [];
@@ -230,6 +230,7 @@ export async function invokePrintBackend({
       if (!effort || !/has no ".*" effort/i.test(err.raw || '')) throw err;
       learned.set(modelId, parseSupportedEfforts(err.raw));
       effort = clampEffort(request.effort, learned.get(modelId));
+      onRetry('effort_rejected');
       raw = await run();
     }
     const result = parsePrintOutput(id, raw);

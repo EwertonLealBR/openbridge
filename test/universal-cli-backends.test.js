@@ -686,12 +686,16 @@ test('effort: CLI backends pass it on, and AGY learns each model\'s limit', asyn
     } else finish(child, [{ event: 'result', result: { status: 'SUCCESS', response: 'ok' } }]);
   })(binary, list, options);
   const learned = new Map();
-  const call = (modelId, effort) => invokePrintBackend({ request: ask('hi', { effort }), modelId, id: 'agy', binary: 'agy', env: {}, spawnImpl, learned });
+  const retries = [];
+  const call = (modelId, effort) => invokePrintBackend({
+    request: ask('hi', { effort }), modelId, id: 'agy', binary: 'agy', env: {}, spawnImpl, learned, onRetry: (reason) => retries.push(reason),
+  });
   await call('m', 'max');
   await call('m', 'max');
   await call('gemini-4-neon-low', 'max');
   await call('m', null);
   assert.deepEqual(used, ['max', 'high', 'high', null, null]);
+  assert.deepEqual(retries, ['effort_rejected']);
 });
 
 test('long AGY prompts are sent whole, and oversized ones fail clearly', async () => {

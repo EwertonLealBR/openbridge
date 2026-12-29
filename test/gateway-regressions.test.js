@@ -2042,7 +2042,7 @@ test('serve and OpenAI lanes log and warn once per launch on Auto Mode safeguard
   assert.equal(warns.filter((m) => /Auto Mode/i.test(m)).length, 1);
 });
 
-test('Auto Mode warning respects setQuiet(true) on stderr while still logging via logger', async (t) => {
+test('Auto Mode warning is held back by setQuiet(true) and given once it is lifted', async (t) => {
   const logs = [];
   const warns = [];
   const proxy = await startProxy({
@@ -2057,15 +2057,20 @@ test('Auto Mode warning respects setQuiet(true) on stderr while still logging vi
     warn: (m) => warns.push(m),
   });
   t.after(() => proxy.close());
-  proxy.setQuiet(true);
-
-  const res = await request(proxy.port, {
+  const autoRequest = () => request(proxy.port, {
     body: { model: 'claude-code/opencode/iceman-free', max_tokens: 16, messages: [{ role: 'user', content: 'run ls' }] },
     headers: { 'anthropic-beta': 'dangerous-tool-use-2026-09-03' },
   });
-  assert.equal(res.status, 200);
-  assert.equal(logs.filter((m) => /Auto Mode/i.test(m)).length, 1);
+
+  proxy.setQuiet(true);
+  assert.equal((await autoRequest()).status, 200);
+  assert.equal(logs.length, 0, 'logger is silent when interactive TUI owns terminal');
   assert.equal(warns.length, 0, 'stderr warn suppressed when interactive TUI owns terminal');
+
+  proxy.setQuiet(false);
+  assert.equal((await autoRequest()).status, 200);
+  assert.equal(logs.filter((m) => /Auto Mode/i.test(m)).length, 1);
+  assert.equal(warns.length, 1);
 });
 
 test('serve variants keep the base model for routing, pricing and context', async (t) => {
@@ -2192,6 +2197,10 @@ test('serve warns once per model about unsupported effort and thinking settings'
   proxy.setQuiet(true);
   await send('claude-code/opencode/big-pickle', { thinking: { type: 'enabled', budget_tokens: 4096 } });
   assert.equal(warns.length, 1);
+  assert.equal(warnings().length, 1);
+  proxy.setQuiet(false);
+  await send('claude-code/opencode/big-pickle', { thinking: { type: 'enabled', budget_tokens: 4096 } });
+  assert.equal(warns.length, 2);
   assert.equal(warnings().length, 2);
   assert.match(warnings()[1], /big-pickle/);
 });

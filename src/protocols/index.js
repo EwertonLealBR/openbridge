@@ -283,6 +283,7 @@ export async function dispatchUniversalRequest({
   log = () => {},
   keepAliveMs = 10000,
   effortOverride = null,
+  onRetry = () => {},
 } = {}) {
   const inProto = normalizeProtocol(clientProtocol);
   const inAdapter = PROTOCOLS[inProto];
@@ -343,6 +344,7 @@ export async function dispatchUniversalRequest({
         modelId: route.modelId,
         signal,
         log,
+        onRetry,
         onText: wantStream ? (text) => {
           if (!text || signal?.aborted) return;
           openStream();
@@ -430,6 +432,7 @@ export async function dispatchUniversalRequest({
       const levels = parseSupportedEfforts(parsedMsg).filter(l => l !== canonicalReq.effort);
       canonicalReq.effort = clampEffort(askedEffort, levels);
       log(`[openbridge] ${route.provider}/${route.modelId} rejected effort "${askedEffort}", using ${canonicalReq.effort || 'its default'}`);
+      onRetry('effort_rejected');
       upstreamRes = await send();
       if (upstreamRes.ok) learned.set(route.modelId, levels);
       else parsedMsg = await readError(upstreamRes);

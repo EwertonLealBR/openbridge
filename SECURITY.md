@@ -106,6 +106,13 @@ OpenBridge runs locally and bridges two local CLIs. It is not a hosted service.
   is cut at 1000 characters. Short passwords and keys in an unknown format can
   still slip through, and a native stream is relayed as received, so read a log
   before you share it.
+- `--log-requests` is off by default. Its entries are built from a fixed list of
+  fields in `src/request-trace.js`: provider and model ids, known endpoint
+  paths, status codes, timings, byte counts and token counts. Prompts, tool data,
+  headers, query strings and upstream error text are never written. A model id
+  is written as the client asked for it, with known key formats masked and
+  anything that is not shaped like an id replaced by `***`. The file is created
+  owner-only on POSIX and is never rotated or uploaded.
 - The isolated Claude Code settings file contains the local proxy token, not
   provider keys.
 - Never paste `auth.json` or `opencode.json` into an issue. Redact model ids and

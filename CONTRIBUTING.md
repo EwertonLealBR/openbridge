@@ -71,6 +71,7 @@ src/spawn.js             safe cross-platform spawning (no shell:true + args)
 src/ui.js                preflight UI, summary panel, color/TTY degradation
 src/banner.js            startup wordmark/arch banner and ANSI color/depth fallbacks
 src/redact.js            credential masking for logs, errors and doctor output
+src/request-trace.js     opt-in JSON Lines request log (--log-requests)
 src/version.js           single package-version read
 test/*.test.js           dependency-free node:test suites
 docs/                    installation, architecture, troubleshooting

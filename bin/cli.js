@@ -10,7 +10,7 @@
 import { randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Windows prints DEP0190 when a child is spawned with args + shell:true. We never
@@ -59,6 +59,7 @@ import { generateTabToken, isOwnWindowLaunchEnabled, overrideConflictWarning, ta
 import { matchesModel } from '../src/model-capabilities.js';
 import { buildModelCatalog, servedModelId, startProxy } from '../src/proxy.js';
 import { redactSecrets, redactUrl } from '../src/redact.js';
+import { createRequestLogWriter } from '../src/request-trace.js';
 import {
   autoModeCompatibilityWarning,
   buildClaudeEnv,
@@ -136,6 +137,10 @@ FLAGS (must come before the "claude" subcommand)
   --refresh               Refresh the catalog via "opencode models --refresh"
                           (falls back cleanly when OpenCode lacks the flag)
   --verbose               Log proxy translation + model routing to stderr
+  --log-requests          Append one JSON line per request (route, attempts, timings,
+                          token counts; no prompts or headers) to a local file
+  --log-file <path>       Write that request log to <path>; implies --log-requests
+                          (default: requests.jsonl next to OpenBridge's state.json)
   --                      Stop OpenBridge option parsing; forward the rest to claude
   -h, --help              Show this help
   -v, --version           Show version
@@ -205,6 +210,7 @@ ENVIRONMENT
   OPENBRIDGE_SERVE_TIMEOUT_MS=900000          outer timeout for an opencode serve run (default 15 minutes)
   OPENBRIDGE_SERVE_FIRST_PROGRESS_TIMEOUT_MS=300000  inactivity cap before first serve output (default 5 minutes; bounded by outer timeout)
   OPENBRIDGE_SERVE_STALL_TIMEOUT_MS=180000            inactivity cap after serve output (default 3 minutes; bounded by outer timeout)
+  OPENBRIDGE_LOG_REQUESTS=1                   same as --log-requests
   OPENBRIDGE_NO_UI=1                          disable the animated preflight UI
   OPENBRIDGE_COLOR_DEPTH=4|8|24              force ANSI color depth (16/256/truecolor aliases; NO_COLOR wins)
   OPENBRIDGE_MAX_BODY_BYTES                 max request body in bytes (default 33554432 = 32 MB; larger gets HTTP 413)
@@ -327,6 +333,9 @@ export function parseCli(argv) {
     if (a === '--favorites') { flags.favorites = true; continue; }
     if (a === '--refresh') { flags.refresh = true; continue; }
     if (a === '--verbose') { flags.verbose = true; continue; }
+    if (a === '--log-requests') { flags.logRequests = true; continue; }
+    if (a === '--log-file') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.logFile = argv[++i]; continue; }
+    if (a.startsWith('--log-file=')) { flags.logFile = a.slice('--log-file='.length) || needValue('--log-file'); continue; }
     if (isHelp(a)) { flags.help = true; continue; }
     if (a === '--version' || a === '-v') { flags.version = true; continue; }
     if (a === '--model' || a === '-m') { if (!argv[i + 1] || argv[i + 1].startsWith('-')) needValue(a); flags.model = argv[++i]; continue; }
@@ -361,13 +370,13 @@ export function parseCli(argv) {
   }
   if (command) {
     const allowedByCommand = {
-      agy: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
-      claude: new Set(['--model', '--haiku-model', '--provider', '--permission-mode', '--allow-tool', '--source', '--effort', '--refresh', '--verbose']),
-      codex: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
-      gemini: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
-      opencode: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
-      aider: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose']),
-      serve: new Set(['--model', '--provider', '--source', '--effort', '--port', '--refresh', '--verbose']),
+      agy: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose', '--log-requests', '--log-file']),
+      claude: new Set(['--model', '--haiku-model', '--provider', '--permission-mode', '--allow-tool', '--source', '--effort', '--refresh', '--verbose', '--log-requests', '--log-file']),
+      codex: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose', '--log-requests', '--log-file']),
+      gemini: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose', '--log-requests', '--log-file']),
+      opencode: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose', '--log-requests', '--log-file']),
+      aider: new Set(['--model', '--provider', '--source', '--effort', '--refresh', '--verbose', '--log-requests', '--log-file']),
+      serve: new Set(['--model', '--provider', '--source', '--effort', '--port', '--refresh', '--verbose', '--log-requests', '--log-file']),
       favorites: new Set(['--provider', '--refresh', '--verbose']),
       stats: new Set(),
       doctor: new Set(),
@@ -386,6 +395,8 @@ export function parseCli(argv) {
       ['--port', Boolean(flags.port)],
       ['--refresh', flags.refresh],
       ['--verbose', flags.verbose],
+      ['--log-requests', Boolean(flags.logRequests)],
+      ['--log-file', Boolean(flags.logFile)],
     ];
     const allowed = allowedByCommand[command];
     for (const [name, active] of activeFlags) {
@@ -468,6 +479,17 @@ export function assertLaunchModelReadiness({ flags = {}, models = [], providerId
 const createVerboseLog = (verbose) => (m) => {
   if (verbose) process.stderr.write(`${redactSecrets(m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`)}\n`);
 };
+
+/** Open the opt-in request log, or return null when it is off. */
+export function openRequestLog(flags, { env = process.env, homedir = resolveHomedir(env), log = () => {} } = {}) {
+  if (!flags.logRequests && !flags.logFile && env.OPENBRIDGE_LOG_REQUESTS !== '1') return null;
+  const file = flags.logFile || join(dirname(openbridgeStatePath({ env, homedir })), 'requests.jsonl');
+  try {
+    return createRequestLogWriter(file, { onError: (err) => log(`request log write failed: ${err.message}`) });
+  } catch (err) {
+    throw Object.assign(new Error(`openbridge: cannot write the request log ${file}: ${err.message}`), { usageError: true });
+  }
+}
 
 const syncTimeoutFromEnv = (env = process.env) => Number(env.OPENBRIDGE_SYNC_TIMEOUT_MS) || undefined;
 
@@ -958,6 +980,7 @@ async function doUniversalCommand(command, args, flags) {
     if (clientOwnsTerminal && !flags.verbose) return;
     process.stderr.write(`${redactSecrets(m.startsWith('[openbridge]') ? m : `[openbridge] ${m}`)}\n`);
   };
+  const requestLog = openRequestLog(flags, { log });
   const sources = flags.source ? flags.source.split(',').map((s) => s.trim()).filter(Boolean) : null;
 
   // Optionally merge OpenCode providers when available (never required).
@@ -1051,6 +1074,7 @@ async function doUniversalCommand(command, args, flags) {
     models: discovered.models,
     logger: log,
     warn,
+    onRequestTrace: requestLog?.write,
     authToken,
     port: requestedPort,
     effort: flags.effort || null,
@@ -1066,6 +1090,7 @@ async function doUniversalCommand(command, args, flags) {
         `  default    : ${defaultProvider}/${defaultModel}`,
         `  providers  : ${[...discovered.providers.keys()].join(', ')}`,
         `  models     : ${discovered.models.length}`,
+        ...(requestLog ? [`  request log: ${requestLog.path}`] : []),
         '',
         'Endpoints:',
         `  Anthropic Messages    : POST ${base}/v1/messages`,
@@ -1122,6 +1147,7 @@ async function doUniversalCommand(command, args, flags) {
     model: `${defaultProvider}/${defaultModel}`,
     explicitModel: Boolean(flags.model),
   });
+  if (requestLog) warn(`request log: ${requestLog.path}`);
   clientOwnsTerminal = true;
   if (!flags.verbose) proxy.setQuiet?.(true);
   const code = await runClientHarness({
@@ -1171,6 +1197,7 @@ async function main() {
   // stray write corrupts the screen. Flags flip at the spawn below.
   let claudeOwnsTerminal = false;
   const log = createVerboseLog(verbose);
+  const requestLog = openRequestLog(flags, { env, homedir, log });
   // Auth-failure hints go to stderr before launch (and in non-interactive
   // runs), but never into a live interactive TUI unless --verbose: a failing
   // background request must fail over silently instead of redrawing the screen.
@@ -1512,6 +1539,7 @@ async function main() {
       aliases: routes.aliases,
       logger: log,
       warn,
+      onRequestTrace: requestLog?.write,
       resumeSessionId: resumeSessionId || null,
       resumeMode,
       lockModel: explicitModel,
@@ -1802,6 +1830,7 @@ async function main() {
 
   detachSignals();
   ui.cleanup();
+  if (requestLog) warn(`request log: ${requestLog.path}`);
   // Once claude owns an interactive TTY, proxy-owned stderr output is off:
   // a background auth failure must fail over silently, never redraw the TUI.
   if (interactive && !verbose) proxy.setQuiet?.(true);
