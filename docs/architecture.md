@@ -159,7 +159,9 @@ request to an OpenAI-compatible chat-completions request:
   Prior-turn `thinking` blocks are forwarded in `reasoning_content`, while
   `redacted_thinking` degrades to an explicit `[redacted_thinking]` marker;
   upstream `reasoning`/`reasoning_content` returns as a separate Anthropic
-  `thinking` block, never visible assistant text. Images inside `tool_result`
+  `thinking` block, never visible assistant text. User text and images keep
+  their input order, including after a `tool_result`. Text-only turns still
+  use a single string with blank lines between blocks. Images inside `tool_result`
   stay `image_url` parts (falling back to `[image]` only when the source cannot
   be encoded), and legacy `function_call` responses synthesize a `tool_use`
   block so `stop_reason: "tool_use"` always has a matching block.

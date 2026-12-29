@@ -692,13 +692,10 @@ function safeStringify(value) {
   }
 }
 
-function assembleOpenaiContent(textParts, imageParts) {
-  if (imageParts.length) {
-    const parts = [];
-    if (textParts.length) parts.push({ type: 'text', text: textParts.join('\n\n') });
-    return parts.concat(imageParts);
-  }
-  return textParts.length ? textParts.join('\n\n') : null;
+function assembleOpenaiContent(parts) {
+  if (!parts.length) return null;
+  if (parts.some((part) => part.type === 'image_url')) return parts;
+  return parts.map((part) => part.text).join('\n\n');
 }
 
 const INLINE_SYSTEM_ROLES = new Set(['system', 'developer', 'context']);
@@ -809,8 +806,7 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
   }
   if (!Array.isArray(msg.content)) return;
 
-  const textParts = [];
-  const imageParts = [];
+  const contentParts = [];
   const reasoningParts = [];
   const toolCalls = [];
   const toolMessages = [];
@@ -819,11 +815,11 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
     if (!block || typeof block !== 'object') continue;
     switch (block.type) {
       case 'text':
-        if (typeof block.text === 'string' && block.text.length) textParts.push(block.text);
+        if (typeof block.text === 'string' && block.text.length) contentParts.push({ type: 'text', text: block.text });
         break;
       case 'image': {
         const img = imageBlockToOpenai(block);
-        if (img) imageParts.push(img);
+        if (img) contentParts.push(img);
         break;
       }
       case 'tool_use':
@@ -865,21 +861,21 @@ function convertMessage(msg, out, { targetModel = '' } = {}) {
     if (toolCalls.length) {
       out.push({
         role: 'assistant',
-        content: textParts.join('\n\n') || '',
+        content: assembleOpenaiContent(contentParts.filter((part) => part.type === 'text')) || '',
         tool_calls: toolCalls,
         ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
       });
-    } else if (textParts.length || imageParts.length || reasoningContent) {
+    } else if (contentParts.length || reasoningContent) {
       out.push({
         role: 'assistant',
-        content: assembleOpenaiContent(textParts, imageParts) || '',
+        content: assembleOpenaiContent(contentParts) || '',
         ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
       });
     }
     return;
   }
 
-  const main = assembleOpenaiContent(textParts, imageParts);
+  const main = assembleOpenaiContent(contentParts);
   // OpenAI Chat Completions requires `tool` responses to immediately follow the
   // preceding `assistant` tool_calls message before any subsequent `user` turn.
   for (const t of toolMessages) out.push(t);
