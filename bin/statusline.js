@@ -54,10 +54,16 @@ function formatTokens(n) {
   if (!Number.isFinite(n)) return 'unknown';
   const trim = (value) => value.replace(/\.0+$/, '').replace(/(\.\d*?)0+$/, '$1');
   if (n >= 1_000_000_000) return `${trim((n / 1_000_000_000).toFixed(2))}b`;
-  if (n >= 1_000_000) return `${trim((n / 1_000_000).toFixed(2))}m`;
+  if (n >= 1_000_000) {
+    const m = trim((n / 1_000_000).toFixed(2));
+    return Number(m) >= 1_000 ? `${trim((n / 1_000_000_000).toFixed(2))}b` : `${m}m`;
+  }
   if (n >= 1_000) {
     const k = n / 1_000;
-    return `${k >= 100 ? String(Math.round(k)) : k.toFixed(1)}k`;
+    const formattedK = k >= 100 ? String(Math.round(k)) : k.toFixed(1);
+    return Number(formattedK) >= 1_000
+      ? `${trim((n / 1_000_000).toFixed(2))}m`
+      : `${formattedK}k`;
   }
   return String(Math.floor(n));
 }
